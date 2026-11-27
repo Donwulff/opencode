@@ -49,11 +49,11 @@ class ShadowTests(unittest.TestCase):
 
     def capture(self):return self.shadow.capture('doc-1')
 
-    def finish(self, case, verdict='routine'):
+    def finish(self, case, verdict='routine', issues=(), escalation=()):
         self.configure(capacity=2)
         self.batch.tick(self.at)
         root=Path(case['directory'])
-        (root/'result.json').write_text(json.dumps({'assessment':verdict,'issues':[],'escalation':[]}))
+        (root/'result.json').write_text(json.dumps({'assessment':verdict,'issues':list(issues),'escalation':list(escalation)}))
         (root/'review.md').write_text('Frozen README diff and receipt reviewed. No release claim.\n')
         completed=subprocess.run([sys.executable,'finish.py'],cwd=root,capture_output=True,text=True)
         self.assertEqual(completed.returncode,0,completed.stderr)
@@ -80,6 +80,12 @@ class ShadowTests(unittest.TestCase):
         held=Shadow(self.dispatcher,self.config).capture('doc-1')
         self.assertEqual(held['stage'],'creating_session');self.assertEqual(len(self.api.creates),1)
         self.assertIsNone(self.dispatcher.db.execute("SELECT 1 FROM queued WHERE task_id=?",(held['shadow_task'],)).fetchone())
+
+    def test_contradictory_review_retains_report_but_requires_escalation(self):
+        case = self.finish(self.capture(), issues=['Frozen prerequisite is absent.'],
+                           escalation=['conflicting_evidence'])
+        self.assertEqual(case['result']['assessment'], 'routine')
+        self.assertEqual(case['effective_assessment'], 'needs_escalation')
 
     def test_delivery_admits_before_older_shadow_and_capacity_is_shared(self):
         case=self.capture()

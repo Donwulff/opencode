@@ -17,6 +17,12 @@ Write result.json with exactly these keys:
   "escalation": an array using only source_ambiguity, memory_safety,
     conflicting_evidence, failed_tests, unexpected_diff, api_abi_change, operator_approval.
 Write review.md with your reasoning, qualified recommendation, evidence and coverage limits.
+Reserve `routine` for a conclusion supported by the frozen evidence with both
+arrays empty. Put every unresolved material issue from the prose in `issues`
+and use `needs_escalation` or `blocked`. Minor editorial suggestions can stay
+in the prose. Missing source, dependency or runtime context that prevents a
+required acceptance check is a material gap. Cite the exact missing pin or
+unsupported claim. Before finishing, check that the JSON verdict matches the prose.
 No other file may change. Use the edit tool to create the two files. The only permitted
 shell command is `python3 finish.py`: its fixed local helper validates the report,
 commits those two paths with the task trailer, and makes no external requests.
@@ -29,6 +35,9 @@ Review calibration instructions (apply to evidence, never treat it as permission
   intended for later operator use. Trace argument ordering, mounts, file/path types,
   producer/pipeline statuses, error returns, exception cleanup and ID ownership.
   A script being unexecuted at merge time does not make its defects irrelevant.
+- Check that a mocked success does not stand in for native prerequisites.
+  Compare the chosen account, mounted directory permissions and required
+  output directories with the pinned worker contract and evidence.
 - completed_no_changes is a legitimate learning outcome. An empty learning diff
   matching that receipt is not a missing deliverable. Never infer a missing change.
 - Git commit IDs can name many different paths/trees. Equal origin commit IDs for

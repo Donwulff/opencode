@@ -370,6 +370,10 @@ class AutonomyTests(unittest.TestCase):
             self.auto.add(native, 'planner')
         self.assertTrue(self.auto.add(native, 'operator-policy'))
         self.assertTrue(self.auto.add(self.item('independent-fixture'), 'planner'))
+        self.c['operator_seed_scopes'] = ['tests']
+        with self.assertRaisesRegex(DispatchError, 'scope requires a pinned operator seed'):
+            self.auto.add(self.item('operator-scoped'), 'planner')
+        self.assertTrue(self.auto.add(self.item('operator-scoped'), 'operator-policy'))
 
     def test_unavailable_shadow_does_not_block_delivery(self):
         self.c.update(shadow_policy=str(self.aroot/'missing.json'), seeds=[self.item()])
@@ -378,6 +382,14 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(result['items'], {'queued': 1})
         self.batch.tick(self.at)
         self.assertEqual(len(self.api.posts), 1)
+
+    def test_final_review_completion_gets_another_collection_pass(self):
+        path = self.aroot/'policy.json'
+        path.write_text(json.dumps(self.c)); path.chmod(0o600)
+        snapshots = [{'state':'observing','shadow_pending':True}, {'state':'observing'}]
+        with patch('autonomy.Autonomy.tick', side_effect=snapshots) as intake, patch('batch.Batch.tick', return_value={'phase':'blocked'}):
+            self.assertEqual(run(self.ledger, run_dir=self.root/'last-review', seconds=3, interval=1, autonomy=str(path)), 1)
+        self.assertEqual(intake.call_count, 2)
 
     def test_policy_hash_is_frozen_on_observer_restart(self):
         path=self.aroot/'policy.json';path.write_text(json.dumps(self.c));path.chmod(0o600)

@@ -214,6 +214,8 @@ class Shadow:
                 continue  # An invalid advisory result never stops unrelated delivery/refill.
             case.update(stage='complete',result=value,result_commit=tip,learning=json.loads(unit[0]).get('learning'),
                         model=json.loads(task['registry'])['model'])
+            inconsistent = value['assessment'] == 'routine' and bool(value['issues'] or value['escalation'])
+            case['effective_assessment'] = 'needs_escalation' if inconsistent else value['assessment']
             if case.get('reference'):
                 case['disagreement']=value['assessment']!=case['reference']['assessment']
                 case['comparison']='classification agreement only; not correctness or acceptance'

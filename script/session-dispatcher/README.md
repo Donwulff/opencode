@@ -365,10 +365,13 @@ verified review without a learning fork. Historical seeds can carry
 `shadow_references` (prior immutable assessment, target and evidence) and are labelled
 retrospective retests. New results without independent references remain **unpaired**.
 Invalid advisory results are held per case and cannot stop independent delivery.
+The collector retains the reported verdict and records an effective
+escalation when a routine report lists material issues or escalation flags.
 
 `native_operator_seeds_only: true` requires an explicit operator seed for every
 native recipe in that policy. `excluded_work` records exact out-of-scope work keys
-and their reasons. Other acceptable proposals continue through intake.
+and their reasons. `operator_seed_scopes` limits named scopes to explicit
+operator seeds. Other acceptable proposals continue through intake.
 
 ```sh
 python3 runner.py --db "$DISPATCH_STATE/ledger.sqlite3" start \

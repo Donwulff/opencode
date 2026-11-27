@@ -217,7 +217,8 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                         state['autonomy'] = automatic.tick()
                     result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
                     if (automatic
-                            and state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
+                            and (state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
+                                 or state['autonomy'].get('shadow_pending'))
                             and result['phase'] in ('complete', 'blocked')):
                         # Reconciliation can publish a result after intake's snapshot.
                         fresh = dispatcher.db.execute('''SELECT 1 FROM autonomy_item a
@@ -226,7 +227,8 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                             WHERE a.policy=? AND u.stage='ready' AND t.state='verified'
                             AND s.task_id IS NULL LIMIT 1''', (automatic.c['id'],)).fetchone()
                         if ((automatic.c.get('reuse_only') and state['autonomy'].get('items', {}).get('pending', 0)) or fresh
-                                or state['autonomy']['state'] == 'awaiting_proposals'):
+                                or state['autonomy']['state'] == 'awaiting_proposals'
+                                or state['autonomy'].get('shadow_pending')):
                             result = {**result, 'batch_phase': result['phase'], 'phase': 'waiting',
                                       'autonomy_wait': 'intake_reconciliation_or_worker_reuse'}
                 except QueueBusy as error:

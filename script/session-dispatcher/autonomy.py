@@ -38,6 +38,9 @@ def policy(path):
     shadow_scopes = c.get('shadow_scopes', list(c['scopes']))
     require(isinstance(shadow_scopes, list) and all(s in c['scopes'] for s in shadow_scopes),
             'Shadow scopes must be authorized autonomy scopes')
+    seed_scopes = c.get('operator_seed_scopes', [])
+    require(isinstance(seed_scopes, list) and all(isinstance(s, str) and s in c['scopes'] for s in seed_scopes),
+            'Operator-seed scopes must be authorized autonomy scopes')
     excluded = c.get('excluded_work', {})
     require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
             'Excluded work requires an operator reason')
@@ -102,6 +105,8 @@ class Autonomy:
         value = proposal(value, self.c)
         excluded = self.c.get('excluded_work', {}).get(value['key'])
         require(not excluded, 'Work outside this policy: ' + (excluded or ''))
+        require(value['scope'] not in self.c.get('operator_seed_scopes', []) or source == 'operator-policy',
+                'This scope requires a pinned operator seed')
         if value['kind'] in self.c.get('native_profiles', {}):
             require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
                     'Native execution requires a pinned operator seed')
@@ -309,9 +314,12 @@ class Autonomy:
             try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError: raise DispatchError('Another autonomy writer owns this policy') from None
             self.shadow_issue = None
+            self.shadow_pending = False
             result = self._tick()
             if self.shadow_issue:
                 result['shadow_issue'] = self.shadow_issue
+            if self.shadow_pending:
+                result['shadow_pending'] = True
             return result
 
     def tick_shadow(self, snapshot, at):
@@ -319,6 +327,7 @@ class Autonomy:
         shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
         shadow.collect()
         count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
+        self.shadow_pending = count > 0
         if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
             cases = {c['source_task'] for c in shadow.cases()}
             cases.update(r['task_id'].removeprefix('shadow-error-') for r in self.d.db.execute(
@@ -337,6 +346,7 @@ class Autonomy:
                         historical = self.c.get('shadow_references', {}).get(task)
                         case = shadow.capture(task, target=historical.get('target') if historical else self.c['base'],
                                               kind='cold_replay' if task in self.c.get('shadow_seeds', []) else 'forward')
+                        self.shadow_pending |= case['stage'] == 'queued'
                         if historical and not case.get('reference'):
                             shadow.reference(case['id'],case['input_hash'],historical['assessment'],
                                              'Retrospective reference from preserved prior review, not a fresh judgment: '+historical['evidence'])
