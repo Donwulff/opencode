@@ -186,7 +186,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                 require(hashlib.sha256(Path(config['autonomy_policy']).read_bytes()).hexdigest() == config['autonomy_hash'],
                         'Autonomy policy changed; use an explicitly renewed run')
                 automatic = Autonomy(dispatcher, policy(config['autonomy_policy']))
-                batch.fair_shadow = True
+                batch.fair_shadow = not automatic.c.get('shadow_spare_only', False)
             attempt = uuid.uuid4().hex
             state = {**config, 'attempt': attempt, 'owner': process_identity(), 'code': code_identity(),
                      'runtime': {'python': sys.version, 'executable': sys.executable},
@@ -216,7 +216,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     if automatic:
                         state['autonomy'] = automatic.tick()
                     result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
-                    if (automatic and automatic.c.get('reuse_only')
+                    if (automatic
                             and state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
                             and result['phase'] in ('complete', 'blocked')):
                         # Reconciliation can publish a result after intake's snapshot.
@@ -225,7 +225,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                             LEFT JOIN autonomy_seen s ON s.policy=a.policy AND s.task_id=a.task_id
                             WHERE a.policy=? AND u.stage='ready' AND t.state='verified'
                             AND s.task_id IS NULL LIMIT 1''', (automatic.c['id'],)).fetchone()
-                        if (state['autonomy'].get('items', {}).get('pending', 0) or fresh
+                        if ((automatic.c.get('reuse_only') and state['autonomy'].get('items', {}).get('pending', 0)) or fresh
                                 or state['autonomy']['state'] == 'awaiting_proposals'):
                             result = {**result, 'batch_phase': result['phase'], 'phase': 'waiting',
                                       'autonomy_wait': 'intake_reconciliation_or_worker_reuse'}

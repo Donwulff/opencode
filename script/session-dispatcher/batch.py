@@ -35,6 +35,16 @@ def stopped_without_terminal(db, task):
     return True
 
 
+def settled_idle(client, task):
+    try:
+        if client.idle(task['session_id']):
+            client.viewed_suffix(task['session_id'], task['cursor'])
+            return True
+    except (DispatchError, OSError, ValueError, KeyError, TypeError):
+        pass  # A reopened or unobservable session still counts.
+    return False
+
+
 def timestamp(value):
     stamp = datetime.fromisoformat(value)
     require(stamp.tzinfo is not None, "Availability needs an explicit UTC offset")
@@ -62,16 +72,17 @@ def inference_held(db, row, client):
         except DispatchError:
             pass  # Missing retention, foreign input or uncertainty retains capacity.
     queued = db.execute("SELECT state,issue FROM queued WHERE task_id=?", (row["id"],)).fetchone()
+    if queued is None and stopped_without_terminal(db, row):
+        learning_hold = db.execute("""SELECT 1 FROM unit u JOIN queued q ON q.task_id=u.task_id
+            JOIN task t ON t.id=u.task_id
+            WHERE u.child_id=? AND u.fork_id=? AND u.stage='needs_review'
+            AND q.state='blocked' AND t.state='verified'""", (row['id'], row['session_id'])).fetchone()
+        if learning_hold and settled_idle(client, row):
+            return False
     if queued is None or queued["state"] != "deferred":
         return True
     if (queued['issue'] or '').startswith(IDLE_DEFERRAL) and stopped_without_terminal(db, row):
-        try:
-            if client.idle(row['session_id']):
-                client.viewed_suffix(row['session_id'], row['cursor'])
-                return False
-        except (DispatchError, OSError, ValueError, KeyError, TypeError):
-            pass  # A reopened or unobservable session must count again.
-        return True
+        return not settled_idle(client, row)
     if (row["terminal"] not in ("failed", "interrupted") or not row["enqueued"] or not row["delivered"]
             or row["issue"] is not None or row["hazard"] != "Execution failed/interrupted; effects may already exist"):
         return True

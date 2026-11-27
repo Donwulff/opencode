@@ -32,6 +32,14 @@ def policy(path):
     require(timestamp(c['until']).tzinfo is not None, 'Explicit autonomy deadline required')
     require(type(c.get('reuse_only', False)) is bool, 'reuse_only must be boolean')
     require(type(c.get('sync_integrated_workers', False)) is bool, 'sync_integrated_workers must be boolean')
+    for key in ('shadow_spare_only', 'native_operator_seeds_only'):
+        require(type(c.get(key, False)) is bool, key + ' must be boolean')
+    shadow_scopes = c.get('shadow_scopes', list(c['scopes']))
+    require(isinstance(shadow_scopes, list) and all(s in c['scopes'] for s in shadow_scopes),
+            'Shadow scopes must be authorized autonomy scopes')
+    excluded = c.get('excluded_work', {})
+    require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
+            'Excluded work requires an operator reason')
     require(not c.get('sync_integrated_workers') or c.get('reuse_only'), 'Guarded sync requires reuse-only policy')
     if c.get('reuse_only'):
         ref = c.get('reuse_ref')
@@ -91,7 +99,11 @@ class Autonomy:
 
     def add(self, value, source):
         value = proposal(value, self.c)
+        excluded = self.c.get('excluded_work', {}).get(value['key'])
+        require(not excluded, 'Work outside this policy: ' + (excluded or ''))
         if value['kind'] in self.c.get('native_profiles', {}):
+            require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
+                    'Native execution requires a pinned operator seed')
             held = self.d.db.execute("""SELECT a.task_id FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id
                 JOIN task t ON t.id=q.task_id WHERE a.policy=? AND json_extract(a.payload,'$.scope')=?
                 AND q.state IN ('blocked','continuing')
@@ -312,8 +324,14 @@ class Autonomy:
             count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
             if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
                 cases = {c['source_task'] for c in shadow.cases()}
+                scopes = self.c.get('shadow_scopes')
+                eligible = None if scopes is None else {
+                    r['task_id'] for r in self.d.db.execute(
+                        "SELECT task_id,payload FROM autonomy_item WHERE policy=?", (self.c['id'],))
+                    if json.loads(r['payload'])['scope'] in scopes}
                 candidates = self.c.get('shadow_seeds', []) + [r['task_id'] for r in snapshot['ready_receipts']
-                    if r.get('purpose', 'delivery') == 'delivery' and r['task_id'].startswith('auto-')]
+                    if r.get('purpose', 'delivery') == 'delivery' and r['task_id'].startswith('auto-')
+                    and (eligible is None or r['task_id'] in eligible)]
                 for task in candidates:
                     if task not in cases:
                         try:

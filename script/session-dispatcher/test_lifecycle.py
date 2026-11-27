@@ -103,6 +103,17 @@ class LifecycleTests(unittest.TestCase):
             self.approve()
         self.assertEqual(self.api.forks, 0)
 
+    def test_learning_disabled_preserves_verified_delivery_without_forking(self):
+        self.policy['enabled'] = False
+        self.submit()
+        self.commit()
+        self.api.finish()
+        unit = self.life.advance('doc-1', True)
+        self.assertEqual(unit['stage'], 'ready')
+        self.assertEqual(unit['detail']['learning'], 'skipped_policy')
+        self.assertEqual(self.life.result('doc-1')['task']['state'], 'verified')
+        self.assertEqual(self.api.forks, 0)
+
     def test_verified_synthetic_notice_is_removed_for_learning_admission(self):
         self.api.fork_notice = True
         unit = self.learning()

@@ -16,7 +16,9 @@ from dispatch import Dispatcher, DispatchError, allowed_paths, digest, encoded, 
 
 
 def snapshot_policy(policy, worktree):
-    require(set(policy) <= {"prompt", "model", "allow", "max_active", "wait_seconds"}, "Unknown learning policy key")
+    require(set(policy) <= {"prompt", "model", "allow", "max_active", "wait_seconds", "enabled"}, "Unknown learning policy key")
+    enabled = policy.get("enabled", True)
+    require(type(enabled) is bool, "Learning enabled must be boolean")
     paths = allowed_paths(policy.get("allow", ["AGENTS.md"]))
     for name in paths:
         file = Path(worktree) / name
@@ -41,6 +43,7 @@ def snapshot_policy(policy, worktree):
     require(type(wait) is int and 0 <= wait <= 86400, "GPU wait must be 0..86400 seconds")
     wrapper = Path(__file__).with_name("templates").joinpath("learn.txt").read_text()
     return {"model": model, "allow": paths, "max_active": maximum, "wait_seconds": wait,
+            **({"enabled": False} if not enabled else {}),
             "prompt": text, "prompt_hash": digest(text), "wrapper": wrapper, "wrapper_hash": digest(wrapper)}
 
 
@@ -216,6 +219,8 @@ class Lifecycle:
         if unit["stage"] == "await_gpu":
             client, local = self.clean(task)
             require(local["head"] == unit["detail"]["task_commit"], "Task HEAD drift")
+            if config.get("enabled") is False:
+                return self.save(task_id, "ready", learning="skipped_policy", final_commit=local["head"])
             waited = (datetime.now(timezone.utc) - datetime.fromisoformat(unit["detail"]["waiting_since"])).total_seconds()
             if not gpu_available:
                 if waited >= config["wait_seconds"]:

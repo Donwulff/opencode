@@ -179,6 +179,22 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.task('doc-2')['state'], 'admitted')
         self.assertEqual(len(self.api.posts), 2)
 
+    def test_settled_interrupted_learning_keeps_lease_but_releases_gpu_slot(self):
+        self.enqueue()
+        self.second()
+        self.batch.tick(self.at)
+        self.commit()
+        self.api.finish()
+        self.batch.tick(self.at)
+        unit = self.life.unit('doc-1')
+        self.api.finish(unit['fork_id'], terminal=None)
+        self.batch.tick(self.at)
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'needs_review')
+        self.assertEqual(self.dispatcher.task(unit['child_id'])['state'], 'uncertain')
+        self.assertEqual(self.dispatcher.task('doc-2')['state'], 'admitted')
+        with self.assertRaisesRegex(DispatchError, 'reserves'):
+            self.approve()
+
     def test_outside_window_and_external_occupancy(self):
         self.enqueue()
         result = self.batch.tick(self.at + timedelta(hours=2))

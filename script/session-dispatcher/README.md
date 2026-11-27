@@ -355,12 +355,20 @@ pre-effect intent; failed/uncertain creation is held and never replayed. No cont
 is created by the refill code. `max_worktrees` bounds retained unreviewed branches;
 reaching it is review backpressure, not permission to overwrite a completed unit.
 
-Optional `shadow_policy` and `shadow_seeds` maintain a shadow backlog on the same
-capacity. After three delivery admissions, a pending shadow gets priority when no
-shadow is active; delivery/learning is never interrupted. Historical seeds can carry
+Optional `shadow_policy` and `shadow_seeds` maintain an advisory review backlog on
+the same capacity. Set `shadow_scopes` to capture only deliveries from this policy
+in those scopes, with explicitly named seeds also eligible. With
+`shadow_spare_only: true`, claimable delivery and planning work has priority.
+Otherwise, after three delivery admissions, a pending shadow gets priority when no
+shadow is active. Set the shadow learning policy's `enabled: false` to record the
+verified review without a learning fork. Historical seeds can carry
 `shadow_references` (prior immutable assessment, target and evidence) and are labelled
 retrospective retests. New results without independent references remain **unpaired**.
 Invalid advisory results are held per case and cannot stop independent delivery.
+
+`native_operator_seeds_only: true` requires an explicit operator seed for every
+native recipe in that policy. `excluded_work` records exact out-of-scope work keys
+and their reasons. Other acceptable proposals continue through intake.
 
 ```sh
 python3 runner.py --db "$DISPATCH_STATE/ledger.sqlite3" start \
