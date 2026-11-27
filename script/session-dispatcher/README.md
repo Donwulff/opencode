@@ -772,6 +772,15 @@ evidence, unknown admission/delivery, a missing terminal, or any
 missing/non-superseded continuation keep the conservative reservation. Nothing
 here resumes, edits or discards the retained record.
 
+For a session that lost its terminal event, `batch.py --db LEDGER defer-idle
+TASK --reason REASON` explicitly defers that enrolled task after a fresh
+reconciliation. It requires an unchanged binding, an idle session with no
+pending input or forms, a complete retained tail, and no live continuation
+or unfinished learning fork. The missing terminal and task/worktree leases
+remain recorded. The pool rechecks liveness and the event tail at admission;
+new activity or an unavailable session API restores the execution reservation.
+Use a separate assignment for any replacement work.
+
 Queue states: the runner processes `pending` (admission), `active` (observation)
 and `continuing` (handoff) rows each tick. Holds and admission/recovery errors
 are scoped to their assignment and dependent tasks. Independent work continues

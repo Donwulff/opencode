@@ -21,6 +21,20 @@ class QueueBusy(DispatchError):
     pass
 
 
+IDLE_DEFERRAL = "Deferred with settled idle session: "
+MISSING_TERMINAL = "No attributable terminal completion; inspect actual Git/effects"
+
+
+def stopped_without_terminal(db, task):
+    if not (task['state'] == 'uncertain' and task['terminal'] is None
+            and task['hazard'] is None and task['issue'] == MISSING_TERMINAL):
+        return False
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='attempt'").fetchone():
+        if db.execute("SELECT 1 FROM attempt WHERE task_id=? AND state!='superseded'", (task['id'],)).fetchone():
+            return False
+    return True
+
+
 def timestamp(value):
     stamp = datetime.fromisoformat(value)
     require(stamp.tzinfo is not None, "Availability needs an explicit UTC offset")
@@ -47,8 +61,16 @@ def inference_held(db, row, client):
                 return False  # Settled inference only; Git/unit/branch leases are untouched.
         except DispatchError:
             pass  # Missing retention, foreign input or uncertainty retains capacity.
-    queued = db.execute("SELECT state FROM queued WHERE task_id=?", (row["id"],)).fetchone()
+    queued = db.execute("SELECT state,issue FROM queued WHERE task_id=?", (row["id"],)).fetchone()
     if queued is None or queued["state"] != "deferred":
+        return True
+    if (queued['issue'] or '').startswith(IDLE_DEFERRAL) and stopped_without_terminal(db, row):
+        try:
+            if client.idle(row['session_id']):
+                client.viewed_suffix(row['session_id'], row['cursor'])
+                return False
+        except (DispatchError, OSError, ValueError, KeyError, TypeError):
+            pass  # A reopened or unobservable session must count again.
         return True
     if (row["terminal"] not in ("failed", "interrupted") or not row["enqueued"] or not row["delivered"]
             or row["issue"] is not None or row["hazard"] != "Execution failed/interrupted; effects may already exist"):
@@ -198,6 +220,29 @@ class Batch:
                     "Only an unsubmitted pending task can be deferred here")
             self.save(task_id, 'deferred', reason)
         return self.status()
+
+    def defer_idle(self, task_id, reason):
+        require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
+        with self.lock():
+            queued = self.d.db.execute("SELECT state,issue FROM queued WHERE task_id=?", (task_id,)).fetchone()
+            require(queued and (queued['state'] in ('active','blocked') or
+                    queued['state']=='deferred' and queued['issue']==IDLE_DEFERRAL+reason),
+                    "Only an interrupted enrolled task can be deferred here")
+            unit = self.life.unit(task_id)
+            require(unit['stage'] in ('task','needs_review') and not unit['fork_id'] and not unit['child_id'],
+                    "An unfinished learning unit cannot be deferred here")
+            self.d.reconcile(task_id)
+            task = self.d.task(task_id)
+            require(stopped_without_terminal(self.d.db, task), "No settled missing-terminal receipt")
+            reg = json.loads(task['registry'])
+            client = self.d.client_factory(reg['connection'])
+            self.d.check_binding(reg, client)
+            require(client.idle(task['session_id']), "Session still owns active or pending work")
+            client.viewed_suffix(task['session_id'], task['cursor'])
+            with self.d.atomic():
+                self.save(task_id, 'deferred', IDLE_DEFERRAL + reason)
+        return {'task_id': task_id, 'queue_state': 'deferred', 'cursor': task['cursor'],
+                'preserved': 'task, session, unit, worktree and observed effects'}
 
     def gate(self, name, at):
         pool = self.pool(name)
@@ -370,6 +415,9 @@ def main():
     defer = commands.add_parser('defer')
     defer.add_argument('task_id')
     defer.add_argument('--reason', required=True)
+    idle = commands.add_parser('defer-idle')
+    idle.add_argument('task_id')
+    idle.add_argument('--reason', required=True)
     status = commands.add_parser("status")
     status.add_argument("--review-ready", action="store_true", help="Read-only unmerged frozen receipt handoff")
     status.add_argument("--repository", help="Target repository for --review-ready")
@@ -415,6 +463,8 @@ def main():
             result = batch.approve_dependency(args.task_id, args.prerequisite, args.reason)
         elif args.command == 'defer':
             result = batch.defer_pending(args.task_id, args.reason)
+        elif args.command == 'defer-idle':
+            result = batch.defer_idle(args.task_id, args.reason)
         elif args.command == "status":
             result = batch.status()
         elif args.command == "tick":

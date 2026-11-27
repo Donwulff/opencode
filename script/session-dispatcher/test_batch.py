@@ -112,6 +112,39 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError, 'another queued'):
             self.batch.enqueue('doc-1', 'worker', 'Different task', ['README.md'], self.policy)
 
+    def test_defer_idle_missing_terminal_releases_only_execution_slot(self):
+        self.enqueue('old-1')
+        self.batch.tick(self.at)
+        self.api.finish(terminal=None)
+        original_unit = self.life.unit('old-1')
+        receipt = self.batch.defer_idle('old-1', 'Host lost terminal record')
+        self.assertEqual(receipt['queue_state'], 'deferred')
+        self.assertEqual(self.life.unit('old-1'), original_unit)
+        self.assertIsNone(self.dispatcher.task('old-1')['terminal'])
+        with self.assertRaisesRegex(DispatchError, 'reserves'):
+            self.approve()
+        self.second_session()
+        self.enqueue('new-1', 'second')
+        self.assertIsNone(self.batch.availability('gpu', self.at))
+        pending = self.api.sessions['ses_fixture']['inbox']
+        pending['msg_later'] = {'id': 'msg_later'}
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+        del pending['msg_later']
+        self.api.append('ses_fixture', 'session.viewed')
+        self.assertIsNone(self.batch.availability('gpu', self.at))
+        self.batch.tick(self.at)
+        self.assertEqual(len(self.api.posts), 2)
+        self.api.append('ses_fixture', 'session.execution.started')
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+
+    def test_defer_idle_refuses_pending_or_active_session(self):
+        self.enqueue('old-1')
+        self.batch.tick(self.at)
+        with self.assertRaises(DispatchError):
+            self.batch.defer_idle('old-1', 'Host lost terminal record')
+        row, = self.dispatcher.db.execute("SELECT state FROM queued WHERE task_id='old-1'").fetchone()
+        self.assertEqual(row, 'active')
+
     def test_capacity_then_learning_then_refill(self):
         self.enqueue()
         self.second()
