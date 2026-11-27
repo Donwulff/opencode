@@ -6,13 +6,14 @@ queue, API, task proofs and learning lifecycle; no inference client or server.
 """
 from datetime import datetime, timezone
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 
-from batch import Batch, timestamp
+from batch import Batch, QueueBusy, timestamp
 from dispatch import DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
@@ -307,7 +308,44 @@ class Autonomy:
         with os.fdopen(fd, 'r+') as handle:
             try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError: raise DispatchError('Another autonomy writer owns this policy') from None
-            return self._tick()
+            self.shadow_issue = None
+            result = self._tick()
+            if self.shadow_issue:
+                result['shadow_issue'] = self.shadow_issue
+            return result
+
+    def tick_shadow(self, snapshot, at):
+        from shadow import Shadow, policy as shadow_policy
+        shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
+        shadow.collect()
+        count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
+        if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
+            cases = {c['source_task'] for c in shadow.cases()}
+            cases.update(r['task_id'].removeprefix('shadow-error-') for r in self.d.db.execute(
+                "SELECT task_id FROM autonomy_seen WHERE policy=? AND task_id LIKE 'shadow-error-%'", (self.c['id'],)))
+            scopes = self.c.get('shadow_scopes')
+            eligible = None if scopes is None else {
+                r['task_id'] for r in self.d.db.execute(
+                    "SELECT task_id,payload FROM autonomy_item WHERE policy=?", (self.c['id'],))
+                if json.loads(r['payload'])['scope'] in scopes}
+            candidates = self.c.get('shadow_seeds', []) + [r['task_id'] for r in snapshot['ready_receipts']
+                if r.get('purpose', 'delivery') == 'delivery' and r['task_id'].startswith('auto-')
+                and (eligible is None or r['task_id'] in eligible)]
+            for task in candidates:
+                if task not in cases:
+                    try:
+                        historical = self.c.get('shadow_references', {}).get(task)
+                        case = shadow.capture(task, target=historical.get('target') if historical else self.c['base'],
+                                              kind='cold_replay' if task in self.c.get('shadow_seeds', []) else 'forward')
+                        if historical and not case.get('reference'):
+                            shadow.reference(case['id'],case['input_hash'],historical['assessment'],
+                                             'Retrospective reference from preserved prior review, not a fresh judgment: '+historical['evidence'])
+                    except QueueBusy:
+                        raise  # No capture was admitted under the contested lock.
+                    except (DispatchError, OSError, ValueError) as error:
+                        self.d.db.execute('INSERT OR IGNORE INTO autonomy_seen VALUES (?,?,?,?)',
+                            (self.c['id'], 'shadow-error-' + task, self.c['base'], encoded({'error':str(error)[:300]})))
+                    break
 
     def _tick(self):
         at = datetime.now(timezone.utc)
@@ -318,33 +356,10 @@ class Autonomy:
             except DispatchError as error:
                 if 'already names a different' in str(error): raise
         if self.c.get('shadow_policy'):
-            from shadow import Shadow, policy as shadow_policy
-            shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
-            shadow.collect()
-            count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
-            if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
-                cases = {c['source_task'] for c in shadow.cases()}
-                scopes = self.c.get('shadow_scopes')
-                eligible = None if scopes is None else {
-                    r['task_id'] for r in self.d.db.execute(
-                        "SELECT task_id,payload FROM autonomy_item WHERE policy=?", (self.c['id'],))
-                    if json.loads(r['payload'])['scope'] in scopes}
-                candidates = self.c.get('shadow_seeds', []) + [r['task_id'] for r in snapshot['ready_receipts']
-                    if r.get('purpose', 'delivery') == 'delivery' and r['task_id'].startswith('auto-')
-                    and (eligible is None or r['task_id'] in eligible)]
-                for task in candidates:
-                    if task not in cases:
-                        try:
-                            historical = self.c.get('shadow_references', {}).get(task)
-                            case = shadow.capture(task, target=historical.get('target') if historical else self.c['base'],
-                                                  kind='cold_replay' if task in self.c.get('shadow_seeds', []) else 'forward')
-                            if historical and not case.get('reference'):
-                                shadow.reference(case['id'],case['input_hash'],historical['assessment'],
-                                                 'Retrospective reference from preserved prior review, not a fresh judgment: '+historical['evidence'])
-                        except (DispatchError, OSError, ValueError) as error:
-                            self.d.db.execute('INSERT OR IGNORE INTO autonomy_seen VALUES (?,?,?,?)',
-                                (self.c['id'], 'shadow-error-' + task, self.c['base'], encoded({'error':str(error)[:300]})))
-                        break
+            try:
+                self.tick_shadow(snapshot, at)
+            except (DispatchError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
+                self.shadow_issue = str(error)[:300]
         pool = self.batch.pool(self.c['pool'])
         if at >= timestamp(self.c['until']) or self.batch.gate(pool['name'], at):
             return {'state':'outside_window'}

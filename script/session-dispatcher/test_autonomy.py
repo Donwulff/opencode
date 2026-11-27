@@ -371,6 +371,14 @@ class AutonomyTests(unittest.TestCase):
         self.assertTrue(self.auto.add(native, 'operator-policy'))
         self.assertTrue(self.auto.add(self.item('independent-fixture'), 'planner'))
 
+    def test_unavailable_shadow_does_not_block_delivery(self):
+        self.c.update(shadow_policy=str(self.aroot/'missing.json'), seeds=[self.item()])
+        result = self.auto.tick()
+        self.assertIn('shadow_issue', result)
+        self.assertEqual(result['items'], {'queued': 1})
+        self.batch.tick(self.at)
+        self.assertEqual(len(self.api.posts), 1)
+
     def test_policy_hash_is_frozen_on_observer_restart(self):
         path=self.aroot/'policy.json';path.write_text(json.dumps(self.c));path.chmod(0o600)
         run(self.ledger,run_dir=self.root/'policy-run',seconds=0,autonomy=str(path))
