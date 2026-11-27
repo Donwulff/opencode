@@ -24,8 +24,10 @@ def policy(path):
     require(not path.stat().st_mode & 0o077, 'Autonomy policy must be private')
     c = read_json(path)
     require(c.get('version') == 1 and re.fullmatch(r'[a-z0-9-]{1,48}', c['id']), 'Invalid autonomy policy')
-    for key, low, high in [('backlog', 1, 32), ('max_tasks', 1, 512), ('max_worktrees', 0, 64)]:
+    for key, low, high in [('backlog', 1, 32), ('max_worktrees', 0, 64)]:
         require(type(c[key]) is int and low <= c[key] <= high, 'Invalid ' + key)
+    limit = c['max_tasks']
+    require(limit is None or type(limit) is int and 1 <= limit <= 512, 'Invalid max_tasks')
     require(c['scopes'] and isinstance(c['scopes'], dict), 'Explicit authorized scopes required')
     require(timestamp(c['until']).tzinfo is not None, 'Explicit autonomy deadline required')
     require(type(c.get('reuse_only', False)) is bool, 'reuse_only must be boolean')
@@ -128,11 +130,16 @@ class Autonomy:
         if old:
             require(old[0] == encoded(value), 'Work key already names a different proposal')
             return False
-        n = self.d.db.execute('SELECT count(*) FROM autonomy_item WHERE policy=?', (self.c['id'],)).fetchone()[0]
-        require(n < self.c['max_tasks'], 'Autonomy task budget reached')
+        require(not self.task_budget_reached(), 'Autonomy task budget reached')
         self.d.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,\'pending\',NULL,?,?,?)',
                           (self.c['id'], value['key'], encoded(value), source, encoded({'reference_origins':origins}), now()))
         return True
+
+    def task_budget_reached(self):
+        limit = self.c['max_tasks']
+        return limit is not None and self.d.db.execute(
+            'SELECT count(*) FROM autonomy_item WHERE policy=?', (self.c['id'],)
+        ).fetchone()[0] >= limit
 
     def consume(self, snapshot):
         for receipt in snapshot['ready_receipts']:
@@ -326,7 +333,7 @@ class Autonomy:
         pending = [t for t in snapshot['tasks'] if t['queue_state']=='pending' and not t['dependencies'] and t.get('purpose') not in ('shadow_review','planning')]
         if len(pending) >= self.c['backlog']: return {'state':'backlog_ready'}
         rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state='pending' ORDER BY rowid", (self.c['id'],)).fetchall()
-        if not rows and self.d.db.execute('SELECT count(*) FROM autonomy_item WHERE policy=?',(self.c['id'],)).fetchone()[0] >= self.c['max_tasks']:
+        if not rows and self.task_budget_reached():
             return {'state':'task_budget_reached'}
         if not rows and self.d.db.execute("SELECT 1 FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id WHERE a.policy=? AND a.source='planner' AND q.state IN ('pending','active','continuing')",(self.c['id'],)).fetchone():
             return {'state':'awaiting_proposals'}

@@ -313,6 +313,8 @@ The private version-1 policy requires `id`, `root` (existing0700), `database`,
 `repository`, full frozen `base`, `connection`, `model`, `pool`, `service_state`,
 `workers` (existing approved registry names), `protected_worktrees`, `learning`,
 `until`, `backlog`, `max_tasks`, `max_worktrees`, `scopes`, and optional `seeds`.
+Set `max_tasks: null` for ongoing intake within the authorized window. Pool
+capacity still bounds concurrent inference and `max_worktrees` bounds storage.
 Set `reuse_only: true` with `reuse_ref: "refs/heads/main"` for a fixed worker pool.
 No new task worktree/session is created; intake waits when every listed worker is
 active, reserved, dirty or has unintegrated work. After explicit review/integration

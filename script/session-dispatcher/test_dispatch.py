@@ -116,7 +116,7 @@ class API:
 
     def append(self, sid, kind, **data):
         events = self.sessions[sid]['events']
-        seq = len(events)
+        seq = events[-1]['durable']['seq'] + 1 if events else 0
         event = {'id': f'evt_{sid}_{seq}', 'created': seq, 'type': kind,
                  'durable': {'aggregateID': sid, 'seq': seq, 'version': 1}, 'data': {'sessionID': sid, **data}}
         events.append(event)

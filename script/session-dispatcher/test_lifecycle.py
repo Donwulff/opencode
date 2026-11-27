@@ -28,19 +28,37 @@ class ForkClient:
             parent = self.api.sessions[path.split('/')[3]]["info"]
             sid = self.api.session(Path(parent["location"]["directory"]), "ses_learning")
             self.api.sessions[sid]["info"]["fork"] = {"sessionID": parent["id"], "boundary": "msg_fixture"}
+            if getattr(self.api, 'fork_notice', False):
+                self.api.sessions[sid]['events'].clear()
+                self.api.append(sid, 'session.forked', parentID=parent['id'])
+                item = {'id': 'msg_fork_notice_' + sid, 'type': 'synthetic', 'delivery': 'steer',
+                        'payload': {'text': '<fork-notice>\nFixture notice\n</fork-notice>'}}
+                self.api.sessions[sid]['inbox'][item['id']] = item
+                event = self.api.append(sid, 'session.inbox.enqueued', inboxID=item['id'], item=item)
+                event['durable']['seq'] = self.api.sessions[parent['id']]['events'][-1]['durable']['seq'] + 1
+                if self.api.fork_notice == 'foreign':
+                    self.api.sessions[sid]['inbox']['another'] = {'id': 'another', 'type': 'user'}
             if self.api.lose_fork:
                 raise DispatchError("Fork response lost; effects unknown")
             return {"data": copy.deepcopy(self.api.sessions[sid]["info"])}
         if method == "PATCH":
-            self.api.sessions[path.split('/')[3]]["info"].update(payload)
+            sid = path.split('/')[3]
+            self.api.sessions[sid]["info"].update(payload)
+            if getattr(self.api, 'fork_notice', False) and 'permissions' in payload:
+                self.api.append(sid, 'session.renamed')
+                self.api.append(sid, 'session.permissions', permissions=payload['permissions'])
             return None
         if method == "POST" and path.endswith("/model"):
             sid = path.split('/')[3]
             self.api.sessions[sid]["info"]["model"] = payload["model"]
             self.api.append(sid, "session.model.selected", model=payload["model"])
             return None
+        if method == 'DELETE' and '/inbox/' in path and getattr(self.api, 'fork_notice', False):
+            _, _, _, sid, _, inbox_id = path.split('/')
+            self.api.sessions[sid]['inbox'].pop(inbox_id)
+            self.api.append(sid, 'session.inbox.cancelled', inboxID=inbox_id)
+            return None
         return self.client.json(method, path, payload)
-
 
 class LifecycleTests(unittest.TestCase):
     git = fixtures.DispatcherTests.git
@@ -84,6 +102,21 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError, 'reserves'):
             self.approve()
         self.assertEqual(self.api.forks, 0)
+
+    def test_verified_synthetic_notice_is_removed_for_learning_admission(self):
+        self.api.fork_notice = True
+        unit = self.learning()
+        self.assertIn('fork_notice', unit['detail'])
+        self.assertEqual(len(self.api.posts), 2)
+
+    def test_synthetic_notice_with_foreign_input_keeps_hold(self):
+        self.api.fork_notice = 'foreign'
+        self.completed()
+        unit = self.life.advance('doc-1', True)
+        self.assertEqual(unit['stage'], 'needs_review')
+        self.assertEqual(set(self.api.sessions[unit['fork_id']]['inbox']),
+                         {'msg_fork_notice_' + unit['fork_id'], 'another'})
+        self.assertEqual(len(self.api.posts), 1)
 
     def test_no_op_is_accounted_and_releases_without_recursive_learning(self):
         unit = self.learning()

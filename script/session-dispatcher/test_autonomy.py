@@ -75,6 +75,20 @@ class AutonomyTests(unittest.TestCase):
         self.assertIn('Production operations, branch merges', native)
         self.assertNotIn('Native correction changes need separate approval', native)
 
+    def test_unlimited_task_budget_preserves_the_concurrency_gate(self):
+        self.c['max_tasks'] = None
+        path = self.aroot / 'policy.json'
+        path.write_text(json.dumps(self.c))
+        path.chmod(0o600)
+        self.assertIsNone(policy(path)['max_tasks'])
+        self.configure(capacity=1)
+        for suffix in range(4):
+            self.assertTrue(self.auto.add(self.item(f'ordered-{suffix}'), 'operator-policy'))
+        self.auto.tick()
+        self.batch.tick(self.at)
+        self.assertFalse(self.auto.task_budget_reached())
+        self.assertEqual(len(self.api.posts), 1)
+
     def test_reuse_only_waits_for_integration_then_reuses_the_same_worker(self):
         self.git('branch','main',self.c['base'])
         self.c.update(reuse_only=True,reuse_ref='refs/heads/main')

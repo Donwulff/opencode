@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in post-task learning on the existing dispatcher ledger; never merges branches."""
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import fcntl
 import http.client
@@ -69,6 +70,116 @@ class Lifecycle:
         client.viewed_suffix(task["session_id"], task["cursor"])
         require(not local["status"], "Worktree is dirty")
         return client, local
+
+    def dismiss_fork_notice(self, task, unit, client):
+        """Cancel the exact synthetic fork notice that would block first fork admission.
+
+        A native fork enqueues a synthetic <fork-notice> steer item before the
+        learning prompt can be approved, and approval requires an idle session
+        with no pending input. Cancel that dispatcher-owned artifact only when
+        the retained fork event log proves this exact shape: a forked origin
+        from the verified parent, the single notice, this unit's own
+        rename/permission/model configuration, no other activity, no sequence
+        gap, a settled watermark, an inactive fork and no forms. Any mismatch
+        returns the hold to review without cancelling or delivering anything.
+        Returns the retained cancellation receipt, or None when nothing was
+        cancelled.
+        """
+        sid = unit["fork_id"]
+        require(isinstance(sid, str) and sid.startswith("ses_"), "missing fork ID")
+        notice_id = "msg_fork_notice_" + sid
+        inbox = client.json("GET", f"/api/session/{sid}/inbox")["data"]
+        if len(inbox) != 1 or inbox[0].get("id") != notice_id:
+            return None  # No dispatcher-owned notice pending; the usual idle gate decides.
+        info = client.json("GET", f"/api/session/{sid}")["data"]
+        require(info.get("id") == sid and info.get("fork", {}).get("sessionID") == task["session_id"]
+                and info.get("location", {}).get("directory") == task["worktree"],
+                "fork notice belongs to another session or worktree")
+        model = unit["config"]["model"]
+        require(all(info.get("model", {}).get(key) == model[key] for key in ("providerID", "id")),
+                "fork notice model mismatch")
+        present, marker = self._fork_notice_shape(list(client.events(sid)), inbox, sid, task, unit, client)
+        require(present, "fork notice is not the pending retained inbox item")
+        require(sid not in client.json("GET", "/api/session/active")["data"], "fork has active execution")
+        require(not client.json("GET", f"/api/session/{sid}/form")["data"], "fork has a form")
+        require(client.tail(sid) == marker, "fork changed after inspection")
+        client.json("DELETE", f"/api/session/{sid}/inbox/{notice_id}")
+        # A lost DELETE response is resolved only by the same retained-event proof.
+        present, marker = self._fork_notice_shape(list(client.events(sid)),
+                                                  client.json("GET", f"/api/session/{sid}/inbox")["data"],
+                                                  sid, task, unit, client)
+        require(not present, "fork did not settle after notice cancellation")
+        require(sid not in client.json("GET", "/api/session/active")["data"]
+                and not client.json("GET", f"/api/session/{sid}/form")["data"],
+                "fork did not settle after notice cancellation")
+        require(client.tail(sid) == marker, "fork changed during notice cancellation")
+        return {"cancelled_tail": marker, "at": now()}
+
+    def _fork_notice_shape(self, events, inbox, sid, task, unit, client):
+        """Return (notice_pending, watermark); reject any other fork effect."""
+        require(events and events[-1].get("type") == "log.synced", "missing fork watermark")
+        marker = events[-1]
+        require(marker.get("aggregateID") == sid, "fork watermark identity")
+        body = events[:-1]
+        types = [e.get("type") for e in body]
+        require(types[:4] == ["session.forked", "session.inbox.enqueued", "session.renamed", "session.permissions"],
+                "unexpected fork event prefix")
+        rest = types[4:]
+        if rest[:1] == ["session.model.selected"]:
+            rest = rest[1:]
+        require(rest in ([], ["session.inbox.cancelled"]), "fork has other activity")
+        fork, enqueued, renamed, permissions = body[:4]
+        require(fork["data"].get("sessionID") == sid and fork["data"].get("parentID") == task["session_id"],
+                "fork parent mismatch")
+        require(fork.get("durable", {}).get("seq") == 0, "fork origin sequence mismatch")
+        notice_id = "msg_fork_notice_" + sid
+        require(enqueued["data"].get("sessionID") == sid and enqueued["data"].get("inboxID") == notice_id,
+                "fork notice identity mismatch")
+        item = enqueued["data"].get("item", {})
+        text = str(item.get("payload", {}).get("text", ""))
+        require(item.get("type") == "synthetic" and item.get("delivery") == "steer"
+                and text.startswith("<fork-notice>\n") and text.endswith("</fork-notice>"),
+                "fork notice content mismatch")
+        require(renamed["data"].get("sessionID") == sid and permissions["data"].get("sessionID") == sid,
+                "fork configuration identity mismatch")
+        rules = ([{"action": "*", "resource": "*", "effect": "deny"},
+                  {"action": "read", "resource": "*", "effect": "allow"}]
+                 + [{"action": "edit", "resource": p, "effect": "allow"} for p in unit["config"]["allow"]])
+        require(permissions["data"].get("permissions") == rules, "fork permission mismatch")
+        # A fork copies the parent's messages, so a parent view acknowledgement may
+        # advance the observer's cursor without advancing the fork's inherited
+        # sequence. Anchor the fork range to the retained successful terminal event.
+        last = self.d.db.execute(
+            "SELECT MAX(seq) FROM observed WHERE task_id=? AND type='session.execution.succeeded'",
+            (task["id"],),).fetchone()[0]
+        require(task["terminal"] == "succeeded" and type(last) is int and last <= task["cursor"],
+                "missing verified parent terminal event")
+        with closing(client.events(task["session_id"], last - 1)) as events:
+            terminal = next(events, None)
+        require(terminal and terminal.get("type") == "session.execution.succeeded"
+                and terminal.get("durable", {}).get("seq") == last
+                and terminal.get("durable", {}).get("aggregateID") == task["session_id"]
+                and terminal.get("data", {}).get("sessionID") == task["session_id"],
+                "parent terminal event mismatch")
+        observed = self.d.db.execute(
+            "SELECT hash FROM observed WHERE task_id=? AND seq=?", (task["id"], last)
+        ).fetchone()
+        require(observed and observed[0] == digest(terminal), "parent terminal event bytes changed")
+        seqs = [e.get("durable", {}).get("seq") for e in body[1:]]
+        require(seqs == list(range(last + 1, last + 1 + len(seqs))), "fork event gap")
+        require(marker.get("seq") == seqs[-1], "fork watermark gap")
+        pending = not rest
+        if rest:
+            require(body[-1]["data"].get("sessionID") == sid
+                    and body[-1]["data"].get("inboxID") == notice_id,
+                    "cancelled a different inbox item")
+            require(not inbox, "inbox remains after notice cancellation")
+        else:
+            require(len(inbox) == 1 and inbox[0].get("id") == notice_id
+                    and inbox[0].get("type") == "synthetic"
+                    and inbox[0].get("delivery") == "steer",
+                    "fork inbox contains unexpected input")
+        return pending, marker["seq"]
 
     def advance(self, task_id, gpu_available=False):
         # A second watcher may inspect status, but must not account/commit a unit concurrently.
@@ -149,7 +260,10 @@ class Lifecycle:
             child_id, sid = unit["child_id"], unit["fork_id"]
             registration = json.loads(task["registry"])
             if not self.d.db.execute("SELECT 1 FROM task WHERE id=?", (child_id,)).fetchone():
-                self.clean(task)
+                client, _local = self.clean(task)
+                receipt = self.dismiss_fork_notice(task, unit, client)
+                if receipt:
+                    self.save(task_id, "learning", fork_notice=receipt)
                 self.d.approve(child_id, sid, task["worktree"], registration["connection"], _unit=task_id)
                 prompt = Template(config["wrapper"]).substitute(task_id=child_id, parent_id=task_id,
                     worktree=task["worktree"], base=unit["detail"]["task_commit"], paths=encoded(config["allow"]),

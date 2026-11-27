@@ -162,6 +162,23 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.task('doc-2')['state'], 'admitted')
         self.assertEqual(len(self.api.posts), 3)  # Two tasks and one learning prompt, once each.
 
+    def test_held_unsubmitted_learning_fork_does_not_block_independent_delivery(self):
+        self.api.fork_notice = 'foreign'
+        self.enqueue()
+        self.second()
+        self.batch.tick(self.at)
+        self.commit()
+        self.api.finish()
+        self.batch.tick(self.at)
+        unit = self.life.unit('doc-1')
+        self.assertEqual(unit['stage'], 'needs_review')
+        self.assertTrue(self.api.sessions[unit['fork_id']]['inbox'])
+        self.assertIsNone(self.dispatcher.db.execute(
+            'SELECT 1 FROM task WHERE id=?', (unit['child_id'],)
+        ).fetchone())
+        self.assertEqual(self.dispatcher.task('doc-2')['state'], 'admitted')
+        self.assertEqual(len(self.api.posts), 2)
+
     def test_outside_window_and_external_occupancy(self):
         self.enqueue()
         result = self.batch.tick(self.at + timedelta(hours=2))

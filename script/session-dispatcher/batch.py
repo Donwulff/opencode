@@ -108,7 +108,9 @@ def capacity_members(db, pool, client, *, owner=None):
         policy, binding = json.loads(row["config"]), json.loads(row["registry"])
         if row['stage'] == 'needs_review' and row['child_id']:
             child = db.execute('SELECT * FROM task WHERE id=?', (row['child_id'],)).fetchone()
-            if child and not inference_held(db, child, client):
+            # Admission always persists a task row before sending. A held
+            # pre-admission fork keeps its lease; any live session is counted above.
+            if child is None or not inference_held(db, child, client):
                 continue  # Settled learning keeps its review/branch lease, not a phantom GPU slot.
         if (row["stage"] != "needs_review" or row["fork_id"]) and binding["connection"] == pool["connection"] \
                 and policy["model"]["providerID"] == pool["provider"]:
@@ -280,7 +282,9 @@ class Batch:
     def pause_limits(self, task_id, spec):
         unit = self.life.unit(task_id)
         for owner, name in ((task_id, spec["task_pool"]), (unit["child_id"], spec["learn_pool"])):
-            if owner is None:
+            # A learning child that never reached admission has no events to limit from;
+            # it must not mask the owning unit's real issue with "Unknown task ID".
+            if owner is None or not self.d.db.execute("SELECT 1 FROM task WHERE id=?", (owner,)).fetchone():
                 continue
             anchor = json.loads(self.d.task(owner)["registry"])["cursor"]
             categories = {row[0] for row in self.d.db.execute("""SELECT f.category FROM feedback f JOIN observed o
