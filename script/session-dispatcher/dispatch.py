@@ -183,15 +183,23 @@ def session_binding(info):
             "model": info["model"], "directory": str(Path(info["location"]["directory"]).resolve())}
 
 
-def allowed_paths(paths):
+def allowed_paths(paths, *, task_id=None):
     result = sorted(set(paths))
-    require(result, "At least one exact allowed file path is required")
+    require(result, "At least one allowed path is required")
     for name in result:
+        if task_id and name == f'integration/{task_id}/':
+            continue
         path = PurePosixPath(name)
         require(name and not path.is_absolute() and ".." not in path.parts and path.parts
                 and path.parts[0] != ".git" and path.as_posix() == name and "\n" not in name and "\0" not in name,
                 "Allowed paths must be normalized repository-relative file names")
     return result
+
+
+def within_paths(names, grants):
+    exact = set(grants)
+    directories = tuple(path for path in grants if path.endswith('/'))
+    return all(name in exact or name.startswith(directories) for name in names)
 
 
 def task_history(worktree, base, head, paths, task_id):
@@ -202,7 +210,7 @@ def task_history(worktree, base, head, paths, task_id):
         require(git(worktree, "show", "-s", "--format=%P", commit).decode().split() == [previous],
                 "Task history is not a linear descendant of its approved base")
         names = git(worktree, "diff", "--name-only", "--no-renames", "-z", previous, commit).decode().split("\0")[:-1]
-        require(set(names) <= set(paths), "Preserved commit changed paths outside the assignment")
+        require(within_paths(names, paths), "Preserved commit changed paths outside the assignment")
         require(f"OpenCode-Task: {task_id}" in git(worktree, "show", "-s", "--format=%B", commit).decode().splitlines(),
                 "Preserved commit lacks the exact task trailer")
         changed.update(names)
@@ -356,7 +364,7 @@ class Dispatcher:
     def submit(self, task_id, name, text, paths, *, learning=None, _unit=None, _prompt=None, _template_hash=None):
         require(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", task_id), "Invalid task ID")
         require(text.strip() and len(text.encode()) <= 65536, "Task text must contain 1..65536 bytes")
-        paths = allowed_paths(paths)
+        paths = allowed_paths(paths, task_id=task_id)
         request_hash = digest([name, text, paths, learning]) if learning is not None else digest([name, text, paths])
         existing = self.db.execute("SELECT * FROM task WHERE id=?", (task_id,)).fetchone()
         if existing:
@@ -552,7 +560,7 @@ class Dispatcher:
             parents = git(local["worktree"], "show", "-s", "--format=%P", commit).decode().split()
             require(parents == [registration["head"]], "Expected one normal commit directly after the approved base")
             paths = git(local["worktree"], "diff", "--name-only", "--no-renames", "-z", registration["head"], commit).decode().split("\0")[:-1]
-            require(paths and set(paths) <= set(json.loads(task["allowed"])), "Commit changed paths outside the assignment")
+            require(paths and within_paths(paths, json.loads(task["allowed"])), "Commit changed paths outside the assignment")
             message = git(local["worktree"], "show", "-s", "--format=%B", commit).decode()
             require(f"OpenCode-Task: {task_id}" in message.splitlines(), "Commit lacks the exact task trailer")
             commits = [commit]

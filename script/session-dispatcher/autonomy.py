@@ -76,6 +76,12 @@ def policy(path):
     if c.get('retire_idle'):
         require(managed and isinstance(c.get('podman_socket'),str) and Path(c['podman_socket']).is_absolute(),
                 'Retirement requires a managed root and the host container service')
+    provenance = c.get('retirement_provenance', {})
+    require(isinstance(provenance, dict)
+            and all(name.startswith('integration/') and '..' not in PurePosixPath(name).parts
+                    and isinstance(blob, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', blob)
+                    for name, blob in provenance.items()),
+            'Retirement provenance requires exact inventory blob pins')
     require(not c.get('sync_integrated_workers') or c.get('reuse_only') or managed,
             'Guarded synchronization requires approved worker ownership')
     if c.get('reuse_only') or managed:
@@ -411,10 +417,21 @@ class Autonomy:
         if root in unresolved or is_mounted(path,mounts):
             return
         # Don't retire a tracked input route or a manually claimed campaign lane.
-        refs = [self.c['reuse_ref'], *git(repo,'for-each-ref','--format=%(refname)',
-                                         'refs/review-campaigns').decode().splitlines()]
-        if subprocess.run(['git','-C',repo,'grep','-F','-q','-e',root,*refs,'--'],capture_output=True).returncode!=1:
+        def reference_heads():
+            campaigns = git(repo,'for-each-ref','--format=%(objectname)','refs/review-campaigns').decode().splitlines()
+            return [git(repo,'rev-parse',self.c['reuse_ref']).decode().strip(), *campaigns]
+
+        refs = reference_heads()
+        if refs[0] != target:
             return
+        matches = subprocess.run(['git','-C',repo,'grep','-F','-l','-z','-e',root,*refs,'--'],capture_output=True)
+        if matches.returncode not in (0,1):
+            return
+        inventory = self.c.get('retirement_provenance', {})
+        for match in matches.stdout.decode().split('\0')[:-1]:
+            commit, _, name = match.partition(':')
+            if name not in inventory or git(repo,'rev-parse',commit+':'+name).decode().strip()!=inventory[name]:
+                return
         with self.batch.lock():
             if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
                 return
@@ -438,7 +455,7 @@ class Autonomy:
                 return
             if git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
                 return
-            if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local:
+            if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local or reference_heads()!=refs:
                 return
             intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now()}
             append({**intent,'stage':'retiring'})
@@ -697,7 +714,9 @@ class Autonomy:
                     name,reg,detail=self.new_worker(row['key'],task)
                 item=json.loads(row['payload'])
                 learning={**self.c['learning'],'model':self.c['model']}
-                paths=['integration/'+task+'/'+p for p in ['README.md','followups.json','inputs.json','results.json','checks.json','artifact-sha256.json','evidence.tar.gz','candidate-tests.patch','candidate-source.patch','candidate-runner.patch','test_verifier.py','test_runner.py','runner.py','probe.pl']]
+                directory = 'integration/'+task+'/'
+                paths = ([directory+'README.md', directory+'followups.json']
+                         if row['source']=='planner' else [directory])
                 self.save(row['key'],'enqueueing',detail,task)
                 self.batch.enqueue(task,name,self.prompt(item,task,row['source']),paths,learning,item['dependencies'],
                                    purpose='planning' if row['source']=='planner' else 'delivery')

@@ -169,6 +169,27 @@ class DispatcherTests(unittest.TestCase):
     def submit(self, task='doc-1', worker='worker', text='Change pending to verified.'):
         return self.dispatcher.submit(task, worker, text, ['README.md'])
 
+    def test_task_directory_grant_accepts_needed_files_and_rejects_siblings(self):
+        task = 'doc-1'
+        directory = self.repo/'integration'/task
+        directory.mkdir(parents=True)
+        with self.assertRaisesRegex(DispatchError,'normalized'):
+            self.dispatcher.submit(task,'worker','Produce only the task record.',['integration/'])
+        self.dispatcher.submit(task,'worker','Produce only the task record.',[f'integration/{task}/'])
+        (directory/'launch-contract.json').write_text('{}\n')
+        sibling = directory.with_name('doc-10')
+        sibling.mkdir()
+        (sibling/'unexpected.json').write_text('{}\n')
+        self.git('add','integration')
+        self.git('commit','-m','Task output','-m',f'OpenCode-Task: {task}')
+        self.api.finish()
+        with self.assertRaisesRegex(DispatchError,'outside the assignment'):
+            self.dispatcher.verify(task,self.git('rev-parse','HEAD'))
+        self.git('rm','-r','integration/doc-10')
+        self.git('commit','--amend','--no-edit')
+        row = self.dispatcher.verify(task,self.git('rev-parse','HEAD'))
+        self.assertEqual(row['verification']['paths'],['integration/doc-1/launch-contract.json'])
+
     def commit(self, task='doc-1', extra=False, trailer=True):
         (self.repo / 'README.md').write_text('Task status: verified.\n')
         if extra:

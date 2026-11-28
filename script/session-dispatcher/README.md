@@ -1048,8 +1048,9 @@ offline, host-fixture or ordinary native scopes through the existing shadow
 review. `archive_prior_policies` can name earlier policies whose offline and
 host-fixture receipts are eligible in those same scopes. The original receipts
 stay frozen. Integration reads their Git objects directly, so active work in
-the source checkout can continue. Task files must occupy a new `integration/TASK_ID/` directory and match their
-artifact manifest. The review must match the frozen delivery and return a
+the source checkout can continue. The task-directory grant admits the files
+needed inside its exact `integration/TASK_ID/` directory. Archive verification
+checks every file against the artifact manifest. The review must match the frozen delivery and return a
 routine assessment without issues, escalation or disagreement. Planning
 records use the exact two-file envelope and current proposal validation.
 Git preserves the original task and learning ancestry. The target retains its
@@ -1074,5 +1075,7 @@ For opt-in `retire_idle`, provide the host `podman_socket`. Cleanup uses
 integrated receipts, branch ancestry, ledger leases, cross-server activity,
 inputs and campaign refs, local files, host mounts and container bind sources.
 It removes a surplus checkout without force and records the branch and exact
-commit before and after the operation. It retains enough eligible spare
-checkouts for the configured pool and reclaims storage when resources are low.
+commit before and after the operation. It retains enough eligible spare checkouts for the configured pool and reclaims
+storage when resources are low. `retirement_provenance` can name exact Git blob
+IDs for reviewed historical inventories whose checkout paths document provenance.
+A changed inventory or another path reference retains the checkout for review.

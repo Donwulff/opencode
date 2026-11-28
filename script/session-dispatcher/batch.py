@@ -260,7 +260,7 @@ class Batch:
     def enqueue(self, task_id, name, text, paths, learning, dependencies=None, *, purpose='delivery'):
         require(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", task_id), "Invalid task ID")
         require(text.strip() and len(text.encode()) <= 65536, "Task text must contain 1..65536 bytes")
-        paths = allowed_paths(paths)
+        paths = allowed_paths(paths, task_id=task_id)
         assignment = {"name": name, "text": text, "paths": paths, "learning": learning}
         require(purpose in ('delivery', 'shadow_review', 'planning'), 'Unknown assignment purpose')
         if purpose != 'delivery':

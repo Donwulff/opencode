@@ -13,7 +13,7 @@ from string import Template
 import uuid
 
 from batch import Batch
-from dispatch import Dispatcher, DispatchError, digest, encoded, git, identity, now, require, task_history
+from dispatch import Dispatcher, DispatchError, digest, encoded, git, identity, now, require, task_history, within_paths
 
 
 def same_model(left, right):
@@ -46,9 +46,15 @@ def checkpoint(task, accept_base=None):
     changed = set(git(task["worktree"], "diff", "--name-only", "--no-renames", "-z", "HEAD").decode().split("\0")[:-1])
     changed.update(git(task["worktree"], "diff", "--cached", "--name-only", "--no-renames", "-z").decode().split("\0")[:-1])
     changed.update(git(task["worktree"], "ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")[:-1])
-    require(changed <= set(paths), "Partial work includes paths outside the assignment; preserve and review it")
+    require(within_paths(changed, paths), "Partial work includes paths outside the assignment; preserve and review it")
+    exact = {name for name in paths if not name.endswith('/')}
+    directories = [name for name in paths if name.endswith('/')]
+    if directories:
+        tracked = git(task["worktree"], "ls-files", "-z", "--", *directories).decode().split("\0")[:-1]
+        exact.update(tracked)
+        exact.update(changed)
     files = {}
-    for name in paths:
+    for name in sorted(exact):
         file = Path(task["worktree"]) / name
         require(not file.is_symlink() and file.resolve().is_relative_to(Path(task["worktree"]).resolve()),
                 "Linked partial files need manual review")

@@ -64,6 +64,32 @@ class AutonomyTests(unittest.TestCase):
         self.c['protected_worktrees'] = [str(root)]
         self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
 
+    def test_retirement_distinguishes_pinned_inventory_from_input_references(self):
+        managed = self.root/'runs'
+        worker = managed/'previous'/'autonomy'/'retire'
+        worker.parent.mkdir(parents=True)
+        self.git('worktree','add','-b','retire',str(worker))
+        self.api.session(worker,'ses_retire')
+        self.approve('retire','ses_retire',worker)
+        branch_tip = self.git('rev-parse','retire')
+        receipt = self.repo/'integration'/'historical-inventory.json'
+        receipt.parent.mkdir()
+        receipt.write_text(json.dumps({'historic_checkout':str(worker)}))
+        rel = str(receipt.relative_to(self.repo))
+        self.git('add',rel)
+        self.git('commit','-m','Retain historical checkout identity')
+        self.c.update(managed_worktrees=str(managed), reuse_ref='refs/heads/fixture',
+                      podman_socket=str(self.root/'podman.sock'))
+        snapshot = {'tasks':[{'worktree':str(worker),'task_id':'retire-1','worktree_reserved':False}],
+                    'ready_receipts':[{'task_id':'retire-1','final_commit':branch_tip,'verified_delivery':True}]}
+        pool = {'capacity':1,'external':1}
+        with patch('autonomy.host_mount_paths', return_value=(set(), set())):
+            self.assertIsNone(self.auto.retire_surplus(snapshot,pool))
+            self.c['retirement_provenance'] = {rel:self.git('rev-parse','HEAD:'+rel)}
+            self.assertEqual(self.auto.retire_surplus(snapshot,pool)['head'],branch_tip)
+        self.assertFalse(worker.exists())
+        self.assertEqual(self.git('rev-parse','retire'),branch_tip)
+
     def test_managed_archive_includes_reviewable_fixtures_and_explicit_prior_policies(self):
         self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture',
                       archive_scopes=['tests'], archive_prior_policies=['prior'],

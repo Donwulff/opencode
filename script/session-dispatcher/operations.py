@@ -65,6 +65,7 @@ def inference_status(url, *, timeout=3):
 
 
 def report(database, *, live=False, run_dir=None, at=None, client_factory=Client, inference_url=None):
+    runner_at = at
     at = at or datetime.now(timezone.utc)
     path = Path(database).absolute()
     require(not path.is_symlink() and path.is_file(), "Existing ordinary ledger required")
@@ -184,7 +185,7 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
                   'counts': {'queue': dict(Counter(row['queue_state'] for row in rows)),
                              'stage': dict(Counter(row['stage'] for row in rows))},
                   'tasks': rows, 'pools': pool_views, 'native_sessions': native,
-                  'ready_receipts': ready, 'runner': inspect_run(path, run_dir=run_dir, at=at),
+                  'ready_receipts': ready, 'runner': inspect_run(path, run_dir=run_dir, at=runner_at),
                   'limits': ['Ledger update time is not a successful native observation timestamp.',
                              'Offline occupancy is unknown. Live snapshots do not authorize dispatch.',
                              'Issue bodies, prompts, tool output and connection credentials are omitted.']}

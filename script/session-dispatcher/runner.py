@@ -100,7 +100,7 @@ def code_identity():
 
 
 def inspect_run(database, *, run_dir=None, at=None):
-    root, at = directory(database, run_dir), at or datetime.now(timezone.utc)
+    root = directory(database, run_dir)
     state_path = root / 'state.json'
     if not state_path.exists():
         return {'state': 'unmanaged_or_no_record', 'run_dir': str(root)}
@@ -122,7 +122,8 @@ def inspect_run(database, *, run_dir=None, at=None):
                     owner = {}
             if ownership == 'held' and owner.get('attempt') != value['attempt']:
                 ownership = 'other_run'
-        age = (at - datetime.fromisoformat(value['heartbeat_at'])).total_seconds()
+        observed_at = at or datetime.now(timezone.utc)
+        age = (observed_at - datetime.fromisoformat(value['heartbeat_at'])).total_seconds()
         freshness = 'fresh' if 0 <= age <= max(30, value['interval'] * 3) else 'stale_or_clock_changed'
         state = ('exited' if value['status'] == 'exited' else 'unobserved_exit' if ownership == 'free'
                  else 'running' if ownership == 'held' and freshness == 'fresh' else 'unknown')
