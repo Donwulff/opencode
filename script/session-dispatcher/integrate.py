@@ -315,7 +315,20 @@ class Integration:
             iid = 'archive_'+digest([task_id,tip,target_ref])[:32]
             previous = self.d.db.execute('SELECT stage FROM integration WHERE id=?',(iid,)).fetchone()
             if previous:
-                return self.public(self.item(iid))  # Including any interrupted external effect.
+                item = self.item(iid)
+                if item['stage']=='merging':
+                    saved = item['snapshot']
+                    commit = saved.get('commit')
+                    if commit and subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',
+                                                 commit,target['head']],capture_output=True).returncode==0:
+                        require(git(target_root,'show','-s','--format=%T %P',commit).decode().split()
+                                == [saved['tree'],saved['target'],saved['source']], 'Archived commit differs from intent')
+                        return self.public(self.save(iid,'merged',receipt=self.archive_receipt(task_id,saved)))
+                    return self.public(self.save(iid,'uncertain',receipt={'issue':'Interrupted archive; exact effect requires review',
+                                                                         'automatic_retry':False}))
+                return self.public(item)
+            require(not self.d.db.execute("SELECT 1 FROM integration WHERE task_id=? AND stage NOT IN ('merged','deferred')",
+                    (task_id,)).fetchone(), 'Existing integration owns this delivery')
             require(not self.d.db.execute("SELECT 1 FROM integration WHERE target=? AND stage IN ('approved','merging','uncertain')",
                     (target['worktree'],)).fetchone(), 'Target has a pending merge or uncertain effect')
             require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',proof['base'],target['head']],
@@ -352,16 +365,21 @@ class Integration:
                     tree=index('write-tree')
                 commit=git(target_root,'commit-tree',tree,'-p',target['head'],'-p',tip,'-m',
                            'Archive verified delivery '+task_id+'\n\nOpenCode-Integration: '+iid).decode().strip()
+                snapshot.update(commit=commit,tree=tree)
+                self.save(iid,'merging',snapshot=snapshot)
                 require(identity(target_root)==target and not os.path.lexists(Path(target_root)/directory),
                         'Archive target changed before integration')
                 completed=subprocess.run(['git','-C',target_root,'merge','--ff-only',commit],capture_output=True,timeout=120)
                 require(completed.returncode==0 and identity(target_root)=={**target,'head':commit},
                         'Archive fast-forward did not finish at the verified merge commit')
-                return self.public(self.save(iid,'merged',receipt={'commit':commit,'source_tip':tip,
-                    'target_before':target['head'],'tree':tree,'task_id':task_id,'verified_at':now(),
-                    'review':review_pin,'qualification_approved':False}))
+                return self.public(self.save(iid,'merged',receipt=self.archive_receipt(task_id,snapshot)))
             except (DispatchError,OSError,subprocess.TimeoutExpired) as error:
                 return self.public(self.save(iid,'uncertain',receipt={'issue':str(error),'automatic_retry':False}))
+
+    def archive_receipt(self, task_id, snapshot):
+        return {'commit':snapshot['commit'],'source_tip':snapshot['source'],'target_before':snapshot['target'],
+                'tree':snapshot['tree'],'task_id':task_id,'verified_at':now(),'review':snapshot['review'],
+                'qualification_approved':False}
 
     def defer(self, integration_id, reason):
         require(reason.strip(),'Record a reason for deferring this unit')

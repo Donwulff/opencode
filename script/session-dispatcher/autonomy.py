@@ -253,20 +253,18 @@ class Autonomy:
     def worker(self, snapshot):
         self.worker_sync = None
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
-        receipts = snapshot['ready_receipts']
+        roots = {t['task_id']:t['worktree'] for t in snapshot['tasks']}
         reuse = self.c.get('reuse_only') or self.c.get('managed_worktrees')
         reusable_base = git(self.c['repository'], 'rev-parse', self.c['reuse_ref'] + '^{commit}').decode().strip() if reuse else self.c['base']
+        ancestors = set(git(self.c['repository'],'rev-list',reusable_base).decode().splitlines())
+        unintegrated = {roots.get(r['task_id']) for r in snapshot['ready_receipts'] if r['final_commit'] not in ancestors}
         for name, reg in self.worker_registrations():
             root = reg['worktree']
-            if root in busy or root in self.c['protected_worktrees']: continue
+            if root in busy or root in unintegrated or root in self.c['protected_worktrees']: continue
             try:
                 local = identity(root)
                 if local['status'] or local['common'] != reg['common'] or local['branch'] != reg['branch']:
                     continue
-                # Never advance a delivered unit's branch before content review.
-                require(all(subprocess.run(['git', '-C', root, 'merge-base', '--is-ancestor', r['final_commit'], reusable_base],
-                                           capture_output=True).returncode == 0
-                            for r in receipts if any(t['task_id']==r['task_id'] and t['worktree']==root for t in snapshot['tasks'])), 'Unintegrated deliverable retains its branch')
                 require(reg['model'] == self.c['model'], 'Model drift')
                 if not self.activity(root): continue
                 self.d.check_lease(local)
@@ -315,27 +313,21 @@ class Autonomy:
         repo = self.c['repository']
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
         target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
-        receipts = {t['task_id']:t for t in snapshot['ready_receipts'] if t['verified_delivery']}
+        ancestors = set(git(repo,'rev-list',target).decode().splitlines())
+        completed = {t['task_id'] for t in snapshot['ready_receipts']
+                     if t['verified_delivery'] and t['final_commit'] in ancestors}
+        heads = dict(line.split(' ',1) for line in
+                     git(repo,'for-each-ref','--format=%(refname) %(objectname)','refs/heads').decode().splitlines())
         seen = {}
         for t in snapshot['tasks']:
             seen.setdefault(t['worktree'],[]).append(t['task_id'])
         eligible = []
         for _,reg in self.worker_registrations():
             root = reg['worktree']
-            if root in busy or root in self.c['protected_worktrees'] or not seen.get(root):
+            if (root in busy or root in self.c['protected_worktrees'] or not seen.get(root)
+                    or not completed.issuperset(seen[root]) or heads.get(reg['branch']) not in ancestors):
                 continue
-            try:
-                local = identity(root)
-                if local['status'] or git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
-                    continue
-                if not all(t in receipts and subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',
-                            receipts[t]['final_commit'],target],capture_output=True).returncode==0 for t in seen[root]):
-                    continue
-                if subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',local['head'],target],
-                                  capture_output=True).returncode==0:
-                    eligible.append((reg,local))
-            except (DispatchError,OSError):
-                continue
+            eligible.append(reg)
         spares = pool['capacity']-pool['external']
         if len(eligible) <= (spares if self.checkout_fits() else 0):
             return
@@ -352,8 +344,8 @@ class Autonomy:
             mounts, binds = mount_tables
             return any(m.is_relative_to(path) for m in mounts|binds) or any(path.is_relative_to(b) for b in binds)
         mounts = host_mount_paths(self.c['podman_socket'])
-        for reg,local in reversed(eligible):
-            root = local['worktree']
+        for reg in reversed(eligible):
+            root = reg['worktree']
             path = Path(root)
             if root in unresolved or is_mounted(path,mounts):
                 continue
@@ -368,10 +360,17 @@ class Autonomy:
                 if self.d.db.execute("SELECT 1 FROM queued WHERE state IN ('pending','active','blocked','continuing') AND instr(spec,?) LIMIT 1",
                                      (root,)).fetchone():
                     continue
-                self.d.check_lease(local)
-                client = self.d.client_factory(reg['connection'])
-                self.d.check_binding(reg,client)
-                if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
+                try:
+                    local = identity(root)
+                    if (local['status'] or local['branch']!=reg['branch'] or local['head'] not in ancestors
+                            or local['common']!=reg['common']):
+                        continue
+                    self.d.check_lease(local)
+                    client = self.d.client_factory(reg['connection'])
+                    self.d.check_binding(reg,client)
+                    if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
+                        continue
+                except (DispatchError,OSError):
                     continue
                 if any((Path(local['git_dir'])/name).exists() for name in
                        ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
@@ -473,11 +472,15 @@ class Autonomy:
         eligible = {task for task,item in local.items() if item['scope'] in scopes
                     and (item['kind']=='offline' or item['kind'] in self.c.get('native_profiles',{}))}
         target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
+        ancestors = set(git(repo,'rev-list',target).decode().splitlines())
+        interrupted = set()
+        if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='integration'").fetchone():
+            interrupted = {row[0] for row in self.d.db.execute(
+                    "SELECT task_id FROM integration WHERE id GLOB 'archive_*' AND stage='merging'").fetchall()}
         return [r for r in snapshot['ready_receipts'] if r['common']==common and r['verified_delivery']
                 and r['proof_kind']=='git_scope' and (r['task_id'] in eligible or
                 r['purpose']=='planning' and r['task_id'] in local)
-                and subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',r['final_commit'],target],
-                                   capture_output=True).returncode==1]
+                and (r['final_commit'] not in ancestors or r['task_id'] in interrupted)]
 
     def archive_ready(self, candidates, cases):
         from integrate import Integration

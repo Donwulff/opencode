@@ -233,16 +233,19 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                                 or state['autonomy'].get('shadow_pending')):
                             result = {**result, 'batch_phase': result['phase'], 'phase': 'waiting',
                                       'autonomy_wait': 'intake_reconciliation_or_worker_reuse'}
-                except QueueBusy as error:
-                    # Only a failed pre-operation lock acquisition is retryable.
-                    # Earlier completed phases retain their durable once-only intents.
-                    state.update(status='waiting', heartbeat_at=now(), phase='waiting',
-                                 wait_reason='ledger_writer_busy', writer_busy_type=type(error).__name__,
-                                 writer_contentions=state.get('writer_contentions', 0) + 1)
-                    save()
-                    stopped.wait(min(config['interval'], max(0, deadline - time.monotonic())))
-                    continue
                 except Exception as error:
+                    # Managed admission, archives and retirement record an intent
+                    # before external effects. Resume observation of those intents.
+                    busy = (isinstance(error,QueueBusy) or (automatic and automatic.c.get('managed_worktrees')
+                            and isinstance(error,sqlite3.OperationalError)
+                            and (getattr(error,'sqlite_errorcode',0)&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)))
+                    if busy:
+                        state.update(status='waiting', heartbeat_at=now(), phase='waiting',
+                                     wait_reason='ledger_writer_busy', writer_busy_type=type(error).__name__,
+                                     writer_contentions=state.get('writer_contentions', 0) + 1)
+                        save()
+                        stopped.wait(min(config['interval'], max(0, deadline - time.monotonic())))
+                        continue
                     state['error_type'] = type(error).__name__
                     state['error_message'] = str(error)[:1024]
                     code, reason = 1, 'observer_error_effects_not_retried'

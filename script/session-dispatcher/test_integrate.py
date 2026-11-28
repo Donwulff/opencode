@@ -96,6 +96,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse','HEAD'),source)
         self.assertEqual((self.target/directory/'README.md').read_bytes(),content)
         self.assertEqual(self.gate.archive(task,self.target,branch,case)['id'],archived['id'])
+        self.gate.save(archived['id'],'merging')  # Model loss of the final receipt after Git committed.
+        recovered = self.gate.archive(task,self.target,branch,case)
+        self.assertEqual(recovered['stage'],'merged')
+        self.assertEqual(recovered['receipt']['commit'],archived['receipt']['commit'])
+        self.assertEqual(self.target_git('rev-parse','HEAD'),archived['receipt']['commit'])
 
     def test_separate_task_learning_commits_merge_once_and_release_source(self):
         key = self.frozen(learning=True)
