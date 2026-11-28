@@ -1050,6 +1050,10 @@ Git preserves the original task and learning ancestry. The target retains its
 existing guidance and the archive receipt grants no qualification or prerequisite
 approval. Uncertain merge effects remain held. Continuous shadow mode accepts
 `max_cases: null` to use the configured admission window and capacity.
+Frozen archive format and manifest checks run before shadow admission. An
+unchanged failed check stays held without a new review. `known_correction_anchors`
+identifies exact existing correction records for offline follow-ups. The
+observer uses the approved offline recipe for those follow-ups.
 
 For opt-in `retire_idle`, provide the host `podman_socket`. Cleanup uses
 integrated receipts, branch ancestry, ledger leases, cross-server activity,

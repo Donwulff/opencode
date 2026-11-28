@@ -47,6 +47,9 @@ def policy(path):
     seed_scopes = c.get('operator_seed_scopes', [])
     require(isinstance(seed_scopes, list) and all(isinstance(s, str) and s in c['scopes'] for s in seed_scopes),
             'Operator-seed scopes must be authorized autonomy scopes')
+    anchors = c.get('known_correction_anchors',[])
+    require(isinstance(anchors,list) and all(isinstance(a,str) and a.startswith('integration/')
+            and '..' not in PurePosixPath(a).parts for a in anchors),'Invalid authorized correction anchors')
     excluded = c.get('excluded_work', {})
     require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
             'Excluded work requires an operator reason')
@@ -101,6 +104,7 @@ class Autonomy:
         self.d, self.c = dispatcher, config
         self.batch = Batch(dispatcher)
         self.activity = activity or self.cross_server_idle
+        self.archive_checks = {}
         with self.d.atomic():
             self.d.db.execute('''CREATE TABLE IF NOT EXISTS autonomy_item (
                 policy TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
@@ -124,8 +128,18 @@ class Autonomy:
         value = proposal(value, self.c)
         excluded = self.c.get('excluded_work', {}).get(value['key'])
         require(not excluded, 'Work outside this policy: ' + (excluded or ''))
-        require(value['scope'] not in self.c.get('operator_seed_scopes', []) or source == 'operator-policy',
-                'This scope requires a pinned operator seed')
+        if source!='operator-policy' and value['scope'] in self.c.get('operator_seed_scopes', []):
+            anchors = set(value['references']) & set(self.c.get('known_correction_anchors',[]))
+            require(value['scope']=='defensive-known-corrections' and value['kind']=='offline' and anchors,
+                    'This scope requires a pinned operator seed or an approved offline correction anchor')
+            value = {**value,'objective':('Continue the exact existing defensive correction pinned by the approved '
+                    'anchor. Inspect the frozen record and completed deliveries for the remaining source-contract, '
+                    'generated-interface, or neutral regression evidence gap. Deliver the smallest correction or '
+                    'offline ordinary verification needed, preserving predecessor artifacts and API behavior. '
+                    'No vulnerability discovery, exploit or failure-trigger development, target reachability analysis, '
+                    'runtime execution, builds, containers, network, package or production changes. '
+                    'If this exact gap is already closed, record the proof and finish without repeating the work. '
+                    'Approved input anchors: '+', '.join(sorted(anchors)))}
         if value['kind'] in self.c.get('native_profiles', {}):
             require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
                     'Native execution requires a pinned operator seed')
@@ -529,11 +543,29 @@ class Autonomy:
             except (DispatchError,OSError,ValueError,KeyError,TypeError) as error:
                 self.archives.append({'task_id':task,'stage':'held','issue':str(error)[:240]})
 
+    def archive_preflight(self, candidates):
+        from integrate import archive_record
+        ready = []
+        for r in candidates:
+            key = (r['task_id'],r['base'],r['task_commit'],r['final_commit'],r['purpose'])
+            if key not in self.archive_checks:
+                try:
+                    archive_record(self.c['repository'],*key[:-1],key[-1]=='planning')
+                    self.archive_checks[key] = None
+                except (DispatchError,ValueError,KeyError,AttributeError,TypeError) as error:
+                    self.archive_checks[key] = str(error)[:240]
+            issue = self.archive_checks[key]
+            if issue:
+                self.archives.append({'task_id':r['task_id'],'stage':'held','issue':issue})
+            else:
+                ready.append(r)
+        return ready
+
     def tick_shadow(self, snapshot, at):
         from shadow import Shadow, policy as shadow_policy
         shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
         cases = shadow.collect()
-        archives = self.archive_candidates(snapshot)
+        archives = self.archive_preflight(self.archive_candidates(snapshot))
         self.archive_ready(archives,cases)
         count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
         self.shadow_pending = count > 0

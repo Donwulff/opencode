@@ -64,6 +64,26 @@ class AutonomyTests(unittest.TestCase):
         self.c['protected_worktrees'] = [str(root)]
         self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
 
+    def test_approved_anchor_admits_only_the_operator_offline_review_recipe(self):
+        scope = 'defensive-known-corrections'
+        anchor = 'integration/existing-correction/README.md'
+        p = self.repo/anchor
+        p.parent.mkdir(parents=True)
+        p.write_text('Frozen ordinary correction inputs.\n')
+        self.git('add',anchor)
+        self.git('commit','-m','Pin existing correction')
+        self.c['base'] = self.git('rev-parse','HEAD')
+        self.c['scopes'][scope] = 'Offline review of an existing correction'
+        self.c['operator_seed_scopes'] = [scope]
+        self.c['known_correction_anchors'] = [anchor]
+        item = {**self.item('pinned-correction'), 'kind':'offline','scope':scope,'references':[anchor]}
+        self.assertTrue(self.auto.add(item,'planner'))
+        payload = json.loads(self.dispatcher.db.execute('SELECT payload FROM autonomy_item WHERE key=?',(item['key'],)).fetchone()[0])
+        self.assertIn(anchor,payload['objective'])
+        self.assertNotIn(item['objective'],payload['objective'])
+        with self.assertRaisesRegex(DispatchError,'pinned operator seed'):
+            self.auto.add({**item,'key':'unanchored','references':['README.md']},'planner')
+
     def finish(self, task, followups=None):
         row=self.dispatcher.task(task);reg=json.loads(row['registry']);tree=Path(reg['worktree'])
         record=tree/'integration'/task;record.mkdir(parents=True)
