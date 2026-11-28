@@ -56,6 +56,9 @@ class AutonomyTests(unittest.TestCase):
                       sync_integrated_workers=True,max_worktrees=None,max_tasks=None)
         self.assertEqual([name for name,_ in self.auto.worker_registrations()],['historic-worker'])
         self.assertEqual(self.auto.worker({'tasks':[],'ready_receipts':[]})[0],'historic-worker')
+        self.api.sessions['ses_historic']['info']['fork'] = {'parent':'ses_fixture'}
+        self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
+        del self.api.sessions['ses_historic']['info']['fork']
         self.c['reserve_bytes'] = 1<<62
         self.assertFalse(self.auto.checkout_fits())
         self.c['protected_worktrees'] = [str(root)]

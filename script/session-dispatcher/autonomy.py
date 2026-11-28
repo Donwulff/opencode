@@ -50,6 +50,10 @@ def policy(path):
     excluded = c.get('excluded_work', {})
     require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
             'Excluded work requires an operator reason')
+    inert = c.get('native_preflight_only',{})
+    require(isinstance(inert,dict) and all(isinstance(v,dict) and set(v)=={'cursor','head'}
+            and type(v['cursor']) is int and isinstance(v['head'],str) and re.fullmatch('[a-f0-9]{40,64}',v['head'])
+            for v in inert.values()),'Native preflight dispositions must pin the stopped effect boundary')
     managed = c.get('managed_worktrees')
     if managed is not None:
         path = Path(managed).resolve(strict=True)
@@ -125,12 +129,13 @@ class Autonomy:
         if value['kind'] in self.c.get('native_profiles', {}):
             require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
                     'Native execution requires a pinned operator seed')
-            held = self.d.db.execute("""SELECT a.task_id FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id
+            held = self.d.db.execute("""SELECT t.* FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id
                 JOIN task t ON t.id=q.task_id WHERE a.policy=? AND json_extract(a.payload,'$.scope')=?
                 AND q.state IN ('blocked','continuing')
-                AND (t.hazard IS NOT NULL OR t.issue IS NOT NULL OR q.issue IS NOT NULL) LIMIT 1""",
-                (self.c['id'],value['scope'])).fetchone()
-            require(not held, 'Native effects in this scope require review before another execution proposal')
+                AND (t.hazard IS NOT NULL OR t.issue IS NOT NULL OR q.issue IS NOT NULL)""",
+                (self.c['id'],value['scope'])).fetchall()
+            require(all(self.preflight_only(task) for task in held),
+                    'Native effects in this scope require review before another execution proposal')
         commits = [self.c['base']]
         pending, visited = [source, *(edge['task'] for edge in value['dependencies'])], set()
         common = git(self.c['repository'],'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()
@@ -169,6 +174,22 @@ class Autonomy:
         self.d.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,\'pending\',NULL,?,?,?)',
                           (self.c['id'], value['key'], encoded(value), source, encoded({'reference_origins':origins}), now()))
         return True
+
+    def preflight_only(self, task):
+        pin = self.c.get('native_preflight_only',{}).get(task['id'])
+        if (not pin or task['state']!='completed' or task['terminal']!='succeeded' or task['issue']
+                or task['hazard'] or task['cursor']!=pin['cursor']):
+            return False
+        reg = json.loads(task['registry'])
+        local = identity(reg['worktree'])
+        if local['status'] or local['head']!=pin['head'] or local['head']!=reg['head']:
+            return False
+        client = self.d.client_factory(reg['connection'])
+        self.d.check_binding(reg,client)
+        if not client.idle(reg['session_id']):
+            return False
+        client.viewed_suffix(reg['session_id'],task['cursor'])
+        return True  # Operator-reviewed no-effect intent; the original hold remains.
 
     def task_budget_reached(self):
         limit = self.c['max_tasks']
@@ -271,6 +292,12 @@ class Autonomy:
                 client = self.d.client_factory(reg['connection'])
                 self.d.check_binding(reg, client)
                 require(client.idle(reg['session_id']), 'Native session busy')
+                if self.c.get('managed_worktrees'):
+                    native = client.json('GET',f"/api/session/{reg['session_id']}")['data']
+                    denied = {r['action'] for r in native.get('permissions',[]) if r.get('effect')=='deny'}
+                    require(native['agent']=='build' and not native.get('fork')
+                            and not denied.intersection({'*','bash','shell','edit','external_directory'}),
+                            'Restricted or forked session is not a managed delivery worker')
                 if reuse:
                     self.sync_worker(root,local,reusable_base,reg,client)
                 else:
@@ -292,8 +319,9 @@ class Autonomy:
             owned = (managed and root.is_relative_to(managed) and root.parent.name=='worktrees'
                      and root.is_dir() and root.resolve()==root and reg['common']==common
                      and reg['connection']==self.c['connection'] and reg['model']==self.c['model'])
-            if (row['name'] in explicit or owned) and root not in seen:
-                seen.add(root)
+            binding = (root,reg['session_id'])
+            if (row['name'] in explicit or owned) and binding not in seen:
+                seen.add(binding)
                 yield row['name'], reg
 
     def checkout_fits(self):
@@ -329,7 +357,7 @@ class Autonomy:
                 continue
             eligible.append(reg)
         spares = pool['capacity']-pool['external']
-        if len(eligible) <= (spares if self.checkout_fits() else 0):
+        if len({reg['worktree'] for reg in eligible}) <= (spares if self.checkout_fits() else 0):
             return
         journal = Path(self.c['root'])/'retirement-receipts.jsonl'
         records = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
