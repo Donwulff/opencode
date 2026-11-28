@@ -105,6 +105,7 @@ class Autonomy:
         self.batch = Batch(dispatcher)
         self.activity = activity or self.cross_server_idle
         self.archive_checks = {}
+        self.retire_cursor = 0
         with self.d.atomic():
             self.d.db.execute('''CREATE TABLE IF NOT EXISTS autonomy_item (
                 policy TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
@@ -386,49 +387,53 @@ class Autonomy:
             mounts, binds = mount_tables
             return any(m.is_relative_to(path) for m in mounts|binds) or any(path.is_relative_to(b) for b in binds)
         mounts = host_mount_paths(self.c['podman_socket'])
-        for reg in reversed(eligible):
-            root = reg['worktree']
-            path = Path(root)
-            if root in unresolved or is_mounted(path,mounts):
-                continue
-            # Don't retire a tracked input route or a manually claimed campaign lane.
-            refs = [self.c['reuse_ref'], *git(repo,'for-each-ref','--format=%(refname)',
-                                             'refs/review-campaigns').decode().splitlines()]
-            if subprocess.run(['git','-C',repo,'grep','-F','-q','-e',root,*refs,'--'],capture_output=True).returncode!=1:
-                continue
-            with self.batch.lock():
-                if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
-                    continue
-                if self.d.db.execute("SELECT 1 FROM queued WHERE state IN ('pending','active','blocked','continuing') AND instr(spec,?) LIMIT 1",
-                                     (root,)).fetchone():
-                    continue
-                try:
-                    local = identity(root)
-                    if (local['status'] or local['branch']!=reg['branch'] or local['head'] not in ancestors
-                            or local['common']!=reg['common']):
-                        continue
-                    self.d.check_lease(local)
-                    client = self.d.client_factory(reg['connection'])
-                    self.d.check_binding(reg,client)
-                    if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
-                        continue
-                except (DispatchError,OSError):
-                    continue
-                if any((Path(local['git_dir'])/name).exists() for name in
-                       ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
-                    continue
-                if git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
-                    continue
-                if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local:
-                    continue
-                intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now()}
-                append({**intent,'stage':'retiring'})
-                result=subprocess.run(['git','-C',repo,'worktree','remove','--',root],capture_output=True,timeout=45)
-                require(result.returncode==0 and not path.exists()
-                        and git(repo,'rev-parse',local['branch']).decode().strip()==local['head'],
-                        'Retirement outcome requires review; history retained')
-                append({**intent,'stage':'retired','retired_at':now()})
-                return intent
+        # Give one checkout its complete safety check per sweep. Deferred
+        # candidates rotate, so reference or server checks cannot starve intake.
+        selected = list(reversed(eligible))
+        reg = selected[self.retire_cursor % len(selected)]
+        self.retire_cursor += 1
+        root = reg['worktree']
+        path = Path(root)
+        if root in unresolved or is_mounted(path,mounts):
+            return
+        # Don't retire a tracked input route or a manually claimed campaign lane.
+        refs = [self.c['reuse_ref'], *git(repo,'for-each-ref','--format=%(refname)',
+                                         'refs/review-campaigns').decode().splitlines()]
+        if subprocess.run(['git','-C',repo,'grep','-F','-q','-e',root,*refs,'--'],capture_output=True).returncode!=1:
+            return
+        with self.batch.lock():
+            if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
+                return
+            if self.d.db.execute("SELECT 1 FROM queued WHERE state IN ('pending','active','blocked','continuing') AND instr(spec,?) LIMIT 1",
+                                 (root,)).fetchone():
+                return
+            try:
+                local = identity(root)
+                if (local['status'] or local['branch']!=reg['branch'] or local['head'] not in ancestors
+                        or local['common']!=reg['common']):
+                    return
+                self.d.check_lease(local)
+                client = self.d.client_factory(reg['connection'])
+                self.d.check_binding(reg,client)
+                if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
+                    return
+            except (DispatchError,OSError):
+                return
+            if any((Path(local['git_dir'])/name).exists() for name in
+                   ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
+                return
+            if git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
+                return
+            if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local:
+                return
+            intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now()}
+            append({**intent,'stage':'retiring'})
+            result=subprocess.run(['git','-C',repo,'worktree','remove','--',root],capture_output=True,timeout=45)
+            require(result.returncode==0 and not path.exists()
+                    and git(repo,'rev-parse',local['branch']).decode().strip()==local['head'],
+                    'Retirement outcome requires review; history retained')
+            append({**intent,'stage':'retired','retired_at':now()})
+            return intent
 
     def new_worker(self, key, task):
         require(not self.c.get('reuse_only'), 'Reuse-only policy forbids creating worktrees')
@@ -494,14 +499,16 @@ class Autonomy:
                 result['shadow_pending'] = True
             if self.archives:
                 result['archives'] = self.archives
-            if self.c.get('retire_idle') and result['state']!='outside_window':
-                try:
-                    retired = self.retire_surplus(report(self.d.path),self.batch.pool(self.c['pool']))
-                    if retired:
-                        result['retired'] = retired
-                except (DispatchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
-                    result['cleanup_wait'] = type(error).__name__ + ': ' + str(error)[:200]
             return result
+
+    def maintain(self, result):
+        if self.c.get('retire_idle') and result['state']!='outside_window':
+            try:
+                retired = self.retire_surplus(report(self.d.path),self.batch.pool(self.c['pool']))
+                if retired:
+                    result['retired'] = retired
+            except (DispatchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
+                result['cleanup_wait'] = type(error).__name__ + ': ' + str(error)[:200]
 
     def archive_candidates(self, snapshot):
         scopes = self.c.get('archive_scopes',[])

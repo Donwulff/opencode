@@ -216,6 +216,8 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     if automatic:
                         state['autonomy'] = automatic.tick()
                     result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
+                    if automatic and automatic.c.get('retire_idle'):
+                        automatic.maintain(state['autonomy'])
                     if (automatic
                             and (state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
                                  or automatic.c.get('managed_worktrees') and state['autonomy'].get('state')!='outside_window'
