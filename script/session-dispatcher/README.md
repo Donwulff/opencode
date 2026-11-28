@@ -794,6 +794,12 @@ remain recorded. The pool rechecks liveness and the event tail at admission;
 new activity or an unavailable session API restores the execution reservation.
 Use a separate assignment for any replacement work.
 
+For a completed delivery under a review hold, `defer-idle --through CURSOR`
+can record a later complete, tool-free exchange at its exact idle cursor.
+The command checks the admission identity, sequence, terminal event, file
+effects and session binding. It preserves the queue hold and branch lease.
+New session activity counts against capacity again.
+
 Queue states: the runner processes `pending` (admission), `active` (observation)
 and `continuing` (handoff) rows each tick. Holds and admission/recovery errors
 are scoped to their assignment and dependent tasks. Independent work continues

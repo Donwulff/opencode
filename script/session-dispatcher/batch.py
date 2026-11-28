@@ -45,6 +45,39 @@ def settled_idle(client, task):
     return False
 
 
+def tool_free_tail(client, task, through):
+    """Pin one completed follow-on exchange without accepting the held delivery."""
+    cursor, sid = task['cursor'], task['session_id']
+    require(0 < through - cursor <= 64, 'Bound the exact follow-on exchange')
+    events = list(client.events(sid, cursor))
+    require(events and events[-1].get('type') == 'log.synced'
+            and events[-1].get('aggregateID') == sid and events[-1].get('seq') == through,
+            'Follow-on watermark differs')
+    events = events[:-1]
+    require([e.get('durable', {}).get('seq') for e in events] == list(range(cursor+1, through+1))
+            and all(e.get('durable', {}).get('aggregateID') == sid
+                    and e.get('data', {}).get('sessionID') == sid for e in events),
+            'Follow-on event gap or identity mismatch')
+    ids = [e.get('id') for e in events]
+    require(all(isinstance(value,str) and value.startswith('evt_') for value in ids)
+            and len(set(ids))==len(ids), 'Follow-on event IDs differ')
+    types = [e['type'] for e in events]
+    require(types[:3] == ['session.inbox.enqueued','session.execution.started','session.inbox.delivered']
+            and types[-1:] == ['session.execution.succeeded'] and types[3:-1].count('session.step.ended')==1,
+            'Follow-on is not one completed exchange')
+    item = events[0]['data']
+    require(item.get('inboxID') and item['inboxID'] != task['message_id']
+            and item['inboxID'] == events[2]['data'].get('inboxID')
+            and item.get('item',{}).get('type') in ('user','synthetic'), 'Follow-on admission differs')
+    allowed = {'session.step.started','session.step.first-token','session.step.streamed',
+               'session.reasoning.started','session.reasoning.ended','session.text.started',
+               'session.text.ended','session.step.ended'}
+    require(set(types[3:-1]) <= allowed and all(e['data'].get('files') == [] for e in events
+            if e['type']=='session.step.ended'), 'Follow-on may have tool or file effects')
+    require(client.idle(sid) and client.tail(sid) == through, 'Follow-on session changed')
+    return digest(events)
+
+
 def timestamp(value):
     stamp = datetime.fromisoformat(value)
     require(stamp.tzinfo is not None, "Availability needs an explicit UTC offset")
@@ -72,6 +105,14 @@ def inference_held(db, row, client):
         except DispatchError:
             pass  # Missing retention, foreign input or uncertainty retains capacity.
     queued = db.execute("SELECT state,issue FROM queued WHERE task_id=?", (row["id"],)).fetchone()
+    if queued and queued['state']=='blocked' and row['state']=='completed' and row['terminal']=='succeeded' \
+            and row['issue'] is None and row['hazard'] is None:
+        held = db.execute("""SELECT detail FROM unit WHERE task_id=? AND stage='needs_review'
+            AND fork_id IS NULL AND child_id IS NULL""",(row['id'],)).fetchone()
+        receipt = json.loads(held[0]).get('inference_deferral',{}) if held else {}
+        if receipt.get('session')==row['session_id'] and receipt.get('cursor')==row['cursor'] \
+                and type(receipt.get('through')) is int and receipt['through']>row['cursor']:
+            return not settled_idle(client, {**dict(row),'cursor':receipt['through']})
     if queued is None and stopped_without_terminal(db, row):
         learning_hold = db.execute("""SELECT 1 FROM unit u JOIN queued q ON q.task_id=u.task_id
             JOIN task t ON t.id=u.task_id
@@ -234,7 +275,7 @@ class Batch:
             self.save(task_id, 'deferred', reason)
         return self.status()
 
-    def defer_idle(self, task_id, reason):
+    def defer_idle(self, task_id, reason, *, through=None):
         require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
         with self.lock():
             queued = self.d.db.execute("SELECT state,issue FROM queued WHERE task_id=?", (task_id,)).fetchone()
@@ -244,6 +285,21 @@ class Batch:
             unit = self.life.unit(task_id)
             require(unit['stage'] in ('task','needs_review') and not unit['fork_id'] and not unit['child_id'],
                     "An unfinished learning unit cannot be deferred here")
+            if through is not None:
+                task = self.d.task(task_id)
+                require(queued['state']=='blocked' and unit['stage']=='needs_review'
+                        and task['state']=='completed' and task['terminal']=='succeeded'
+                        and task['enqueued'] and task['delivered'] and not task['hazard'] and not task['issue'],
+                        'A completed delivery with a separate review hold is required')
+                reg = json.loads(task['registry'])
+                client = self.d.client_factory(reg['connection'])
+                self.d.check_binding(reg,client)
+                proof = tool_free_tail(client,task,through)
+                receipt = {'session':task['session_id'],'cursor':task['cursor'],'through':through,
+                           'event_hash':proof,'reason':reason,'recorded_at':now()}
+                with self.d.atomic():
+                    self.life.save(task_id,'needs_review',inference_deferral=receipt)
+                return {'task_id':task_id,'queue_state':'blocked','inference_deferral':receipt}
             self.d.reconcile(task_id)
             task = self.d.task(task_id)
             require(stopped_without_terminal(self.d.db, task), "No settled missing-terminal receipt")
@@ -433,6 +489,7 @@ def main():
     idle = commands.add_parser('defer-idle')
     idle.add_argument('task_id')
     idle.add_argument('--reason', required=True)
+    idle.add_argument('--through', type=int, help='Exact tool-free follow-on cursor for a completed review hold')
     status = commands.add_parser("status")
     status.add_argument("--review-ready", action="store_true", help="Read-only unmerged frozen receipt handoff")
     status.add_argument("--repository", help="Target repository for --review-ready")
@@ -479,7 +536,7 @@ def main():
         elif args.command == 'defer':
             result = batch.defer_pending(args.task_id, args.reason)
         elif args.command == 'defer-idle':
-            result = batch.defer_idle(args.task_id, args.reason)
+            result = batch.defer_idle(args.task_id, args.reason, through=args.through)
         elif args.command == "status":
             result = batch.status()
         elif args.command == "tick":

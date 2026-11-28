@@ -195,6 +195,34 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError, 'reserves'):
             self.approve()
 
+    def test_completed_review_hold_releases_slot_only_after_a_tool_free_exchange(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        (self.repo/'extra.txt').write_text('Out-of-scope fixture.\n')
+        self.git('add','extra.txt')
+        self.git('commit','-m','Held delivery\n\nOpenCode-Task: doc-1')
+        self.api.finish()
+        self.batch.tick(self.at)
+        sid = 'ses_fixture'
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'needs_review')
+        self.api.append(sid,'session.inbox.enqueued',inboxID='another',item={'type':'synthetic'})
+        self.api.append(sid,'session.execution.started')
+        self.api.append(sid,'session.inbox.delivered',inboxID='another')
+        self.api.append(sid,'session.step.started')
+        end = self.api.append(sid,'session.step.ended',files=['extra.txt'])
+        terminal = self.api.append(sid,'session.execution.succeeded')['durable']['seq']
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+        with self.assertRaisesRegex(DispatchError,'effects'):
+            self.batch.defer_idle('doc-1','Fixture proof',through=terminal)
+        end['data']['files'] = []
+        result = self.batch.defer_idle('doc-1','Fixture proof',through=terminal)
+        self.assertEqual(result['queue_state'],'blocked')
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        with self.assertRaisesRegex(DispatchError,'reserves'):
+            self.approve()
+        self.api.sessions[sid]['active'] = True
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
     def test_outside_window_and_external_occupancy(self):
         self.enqueue()
         result = self.batch.tick(self.at + timedelta(hours=2))
