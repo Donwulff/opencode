@@ -29,8 +29,8 @@ def policy(path):
             type(count) is int and 1 <= count <= (10000 if c.get('continuous') else 10))
             and type(c['max_disagreements']) is int and 1 <= c['max_disagreements'] <= 3, 'Bounded shadow trial required')
     require(type(c.get('continuous', False)) is bool, 'Explicit continuous flag required')
-    if c.get('continuous'):
-        require(timestamp(c['until']).tzinfo is not None, 'Bound continuous comparisons by the approved window')
+    if c.get('continuous') and c.get('until') is not None:
+        require(timestamp(c['until']).tzinfo is not None, 'Invalid advisory review deadline')
     root = Path(c['root']).resolve(strict=True)
     validate_directory(c['database'], root)
     require(not root.stat().st_mode & 0o077 and not root.is_relative_to(Path(c['repository']).resolve()),
@@ -88,7 +88,13 @@ class Shadow:
         if existing:
             return existing  # Interrupted setup stays held: no filesystem/native-effect replay.
         require(self.c['max_cases'] is None or len(self.cases()) < self.c['max_cases'], 'Shadow case budget reached')
-        require(not self.c.get('continuous') or datetime.now(timezone.utc) < timestamp(self.c['until']), 'Shadow window closed')
+        if self.c.get('continuous'):
+            at = datetime.now(timezone.utc)
+            if self.c.get('until') is not None:
+                require(at < timestamp(self.c['until']), 'Shadow window closed')
+            else:
+                pool = self.batch.matching_pool(self.c['connection'], self.c['model']['providerID'])
+                require(not self.batch.gate(pool, at), 'Shadow pool admission closed')
         require(self.c.get('continuous') or sum(bool(x.get('disagreement')) for x in self.cases()) < self.c['max_disagreements'], 'Shadow disagreement stop reached')
         repo = self.c['repository']
         target = git(repo, 'rev-parse', '--verify', (target or self.c['target_ref']) + '^{commit}').decode().strip()
@@ -113,15 +119,21 @@ class Shadow:
         paths = git(repo, 'diff', '--name-only', '-z', receipt['base'], receipt['final_commit']).decode().split('\0')[:-1]
         for phase, base, tip in [('task',receipt['base'],receipt['task_commit']), ('learning',receipt['task_commit'],receipt['final_commit'])]:
             put('patches/'+phase+'.diff', git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', base, tip))
-        pending = [(p,0) for p in paths]
+        references = {}
+        if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='autonomy_item'").fetchone():
+            origin_row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE task_id=?', (task_id,)).fetchone()
+            if origin_row:
+                references = json.loads(origin_row['detail']).get('reference_origins', {})
+        pending = [(p,0) for p in dict.fromkeys([*paths, *references])]
         missing = []
         while pending:
             path, depth = pending.pop(0)
             if path in exported: continue
             require(len(exported) < 256, 'Narrow the shadow reference closure')
-            origin = receipt['final_commit']
+            origin = receipt['final_commit'] if path in paths else references.get(path, receipt['final_commit'])
+            require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', origin), 'Invalid frozen input origin')
             result = subprocess.run(['git','-C',repo,'show',origin+':'+path], capture_output=True)
-            if result.returncode and path not in paths:
+            if result.returncode and path not in paths and path not in references:
                 # Dependency records can be integrated after the task base without
                 # being copied into the author's reserved worktree. Freeze the
                 # pre-decision target copy and identify its different provenance.

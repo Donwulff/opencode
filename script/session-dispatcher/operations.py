@@ -69,15 +69,17 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
     path = Path(database).absolute()
     require(not path.is_symlink() and path.is_file(), "Existing ordinary ledger required")
     require(path.stat().st_mode & 0o077 == 0, "Ledger must be private (chmod 600)")
-    # Do not hold a live ledger read transaction across potentially slow native GETs.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)) as source:
-        require(source.execute("PRAGMA application_id").fetchone()[0] == 0x4F434450, "Not a dispatcher ledger")
-        db = sqlite3.connect(':memory:', isolation_level=None)
-        try:
-            source.backup(db)
-        except BaseException:
-            db.close()
-            raise
+    # Only native probes need a copy because their GETs can hold the snapshot open.
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+    if live:
+        with closing(db) as source:
+            require(source.execute("PRAGMA application_id").fetchone()[0] == 0x4F434450, "Not a dispatcher ledger")
+            db = sqlite3.connect(':memory:', isolation_level=None)
+            try:
+                source.backup(db)
+            except BaseException:
+                db.close()
+                raise
     db.row_factory = sqlite3.Row
     try:
         db.execute("BEGIN")
@@ -204,6 +206,7 @@ def review_ready(database, repository, ref='HEAD', *, snapshot=None):
     common = git(repository, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip()
     target = git(repository, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
     counts, units = Counter(), []
+    ancestors = set(git(repository, 'rev-list', target).decode().splitlines())
     for receipt in snapshot['ready_receipts']:
         if receipt.get('purpose') == 'shadow_review':
             continue  # Advisory calibration cannot become an integration unit.
@@ -230,7 +233,7 @@ def review_ready(database, repository, ref='HEAD', *, snapshot=None):
                     and ancestor(commits['task_commit'], commits['final_commit']), 'Frozen receipt ancestry disagrees')
             learning = receipt['learning_commit']
             require(not learning or learning == commits['final_commit'], 'Learning commit disagrees with final receipt')
-            if ancestor(commits['final_commit'], target):
+            if commits['final_commit'] in ancestors:
                 counts['already_integrated'] += 1
                 continue
             require(ancestor(commits['base'], target), 'Target does not contain the approved task base')

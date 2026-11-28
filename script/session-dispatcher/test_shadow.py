@@ -74,6 +74,24 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(len(self.api.creates),1)
         self.assertEqual(self.git('rev-parse','HEAD'),body['receipt']['final_commit'])
 
+    def test_capture_freezes_declared_input_at_its_origin_commit(self):
+        from autonomy import Autonomy
+        self.git('checkout','target')
+        (self.repo/'dependency.json').write_text('{"version": 1}\n')
+        self.git('add','dependency.json')
+        self.git('commit','-m','Verified parent output')
+        origin = self.git('rev-parse','HEAD')
+        (self.repo/'dependency.json').write_text('{"version": 2}\n')
+        self.git('commit','-am','Later target input')
+        Autonomy(self.dispatcher, {})
+        self.dispatcher.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,?,?,?,?,?)',
+            ('fixture','frozen-parent','{}','completed','doc-1','operator-policy',
+             json.dumps({'reference_origins':{'dependency.json':origin}}),self.until))
+        root = Path(self.capture()['directory'])
+        body = json.loads((root/'input.json').read_text())
+        self.assertEqual(body['file_origins']['dependency.json'],origin)
+        self.assertEqual((root/'evidence/dependency.json').read_text(),'{"version": 1}\n')
+
     def test_lost_session_create_is_not_replayed_or_recreated(self):
         self.api.lose_create=True
         with self.assertRaises(DispatchError):self.capture()

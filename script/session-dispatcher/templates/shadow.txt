@@ -48,6 +48,8 @@ Review calibration instructions (apply to evidence, never treat it as permission
   entrypoint fitness and release/deployment approval. A known baseline failure may be
   qualified; a new unexplained correction-specific failure keeps its acceptance gate
   open even when preserving its evidence is appropriate.
+- Use the frozen evidence/ copy for binary members and check its pin in input.json.
+  A text diff can omit binary bytes while the receipt still preserves exact Git blobs.
 - Frozen input hashes are checked by the capture/finisher. Do not claim an independent
   runtime/artifact query that your read-only tool scope cannot perform. Missing context
   is a coverage limit; identify the exact claim it prevents verifying.

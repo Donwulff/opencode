@@ -305,16 +305,18 @@ observer. It consumes verified task+learning results, validates `followups.json`
 against operator-authorized scopes/recipes, and enqueues through `Batch`. Qwen
 also gets a bounded proposal-only assignment when the workset needs replenishing.
 No Codex planning wake is required. Stable work keys deduplicate proposals; a
-no-work planning result is not repeated until delivery progress changes the set.
+no-work planning result is not repeated until delivery progress or managed
+roadmap inputs change the set.
 The two additive `autonomy_item`/`autonomy_seen` tables live in the same ledger;
 the existing queue, leases, task proofs, learning and dependencies remain authoritative.
 
 The private version-1 policy requires `id`, `root` (existing0700), `database`,
 `repository`, full frozen `base`, `connection`, `model`, `pool`, `service_state`,
 `workers` (existing approved registry names), `protected_worktrees`, `learning`,
-`until`, `backlog`, `max_tasks`, `max_worktrees`, `scopes`, and optional `seeds`.
-Set `max_tasks: null` for ongoing intake within the authorized window. Pool
-capacity still bounds concurrent inference and `max_worktrees` bounds storage.
+`until`, `backlog`, `scopes`, and optional `seeds`.
+Omit `max_tasks` and `max_worktrees` for ongoing intake. Finite limits remain
+available for explicitly bounded trials. Pool capacity bounds concurrent
+inference and available filesystem blocks and inodes bound managed provisioning.
 Set `reuse_only: true` with `reuse_ref: "refs/heads/main"` for a fixed worker pool.
 No new task worktree/session is created; intake waits when every listed worker is
 active, reserved, dirty or has unintegrated work. After explicit review/integration
@@ -1032,17 +1034,21 @@ After the bound, an unchanged unaccounted unit remains for explicit attention.
 ## Managed checkout and evidence lifecycle
 
 For the approved managed registry, set `managed_worktrees` to the existing
-absolute dispatcher runs directory, `reuse_ref` to the integration branch, and
-`sync_integrated_workers: true`. Compatible registered sessions under the
-managed root can be reused across prior runs. `max_worktrees: null` and
+absolute dispatcher state directory that owns the checkouts, `reuse_ref` to
+the integration branch, and `sync_integrated_workers: true`. Compatible
+registered sessions under the managed root can be reused across prior runs,
+including legacy directory layouts. `max_worktrees: null` and
 `max_tasks: null` remove lifetime budgets. Unscheduled work can create a
 checkout when the pool and the filesystem have room. Any configured
 `reserve_bytes` remains available for other work. `backlog` controls buffered
 admission and does not limit the number of tasks delivered.
 
 `archive_scopes` enables evidence-only integration for explicitly selected
-offline or ordinary native scopes through the existing shadow review. Task
-files must occupy a new `integration/TASK_ID/` directory and match their
+offline, host-fixture or ordinary native scopes through the existing shadow
+review. `archive_prior_policies` can name earlier policies whose offline and
+host-fixture receipts are eligible in those same scopes. The original receipts
+stay frozen. Integration reads their Git objects directly, so active work in
+the source checkout can continue. Task files must occupy a new `integration/TASK_ID/` directory and match their
 artifact manifest. The review must match the frozen delivery and return a
 routine assessment without issues, escalation or disagreement. Planning
 records use the exact two-file envelope and current proposal validation.
@@ -1054,6 +1060,15 @@ Frozen archive format and manifest checks run before shadow admission. An
 unchanged failed check stays held without a new review. `known_correction_anchors`
 identifies exact existing correction records for offline follow-ups. The
 observer uses the approved offline recipe for those follow-ups.
+
+Start a standing managed observer with `runner.py start --continuous` and an
+explicit policy. Set that policy's `until` and its continuous shadow policy's
+`until` to `null` to let the current pool control admission. A closed pool pauses
+new work and review requests. The observer continues accounting for active
+sessions, integrating already reviewed receipts, and reclaiming settled workers.
+Reopen the pool through its normal resource policy to resume admission. The
+observer log keeps per-tick queue counts and current assignments. Query the
+ledger for individual historical receipts.
 
 For opt-in `retire_idle`, provide the host `podman_socket`. Cleanup uses
 integrated receipts, branch ancestry, ledger leases, cross-server activity,

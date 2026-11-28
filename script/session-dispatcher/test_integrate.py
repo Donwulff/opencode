@@ -89,11 +89,15 @@ class IntegrationTests(unittest.TestCase):
             self.gate.archive(task,self.target,branch,case)
         self.assertEqual(self.target_git('rev-parse','HEAD'),self.target_base)
         case['result']['issues'] = []
+        self.git('commit','--allow-empty','-m','Later independent work')
+        later = self.git('rev-parse','HEAD')
+        (self.repo/'local-progress.txt').write_text('Ongoing local work.\n')
         archived = self.gate.archive(task,self.target,branch,case)
         self.assertEqual(archived['stage'],'merged')
         self.assertFalse(archived['qualification_approved'])
         self.assertEqual(self.target_git('show','-s','--format=%P','HEAD').split(),[self.target_base,source])
-        self.assertEqual(self.git('rev-parse','HEAD'),source)
+        self.assertEqual(self.git('rev-parse','HEAD'),later)
+        self.assertEqual((self.repo/'local-progress.txt').read_text(),'Ongoing local work.\n')
         self.assertEqual((self.target/directory/'README.md').read_bytes(),content)
         self.assertEqual(self.gate.archive(task,self.target,branch,case)['id'],archived['id'])
         self.gate.save(archived['id'],'merging')  # Model loss of the final receipt after Git committed.

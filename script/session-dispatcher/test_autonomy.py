@@ -47,7 +47,7 @@ class AutonomyTests(unittest.TestCase):
 
     def test_managed_reuse_discovers_historical_registry_without_a_fixed_list(self):
         managed = self.root/'runs'
-        root = managed/'previous'/'worktrees'/'historic-worker'
+        root = managed/'previous'/'autonomy'/'historic-worker'
         root.parent.mkdir(parents=True)
         self.git('worktree','add','-b','historic-worker',str(root))
         self.api.session(root,'ses_historic')
@@ -63,6 +63,49 @@ class AutonomyTests(unittest.TestCase):
         self.assertFalse(self.auto.checkout_fits())
         self.c['protected_worktrees'] = [str(root)]
         self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
+
+    def test_managed_archive_includes_reviewable_fixtures_and_explicit_prior_policies(self):
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture',
+                      archive_scopes=['tests'], archive_prior_policies=['prior'],
+                      native_profiles={'native-test':'Only the current policy authorizes execution.'})
+        for policy_id, task, kind in [('fixture','current-fixture','fixture'),
+                                      ('prior','prior-fixture','fixture'),
+                                      ('prior','prior-native','native-test'),
+                                      ('unknown','unknown-fixture','fixture')]:
+            self.dispatcher.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,?,?,?,?,?)',
+                (policy_id, task, json.dumps({**self.item(task),'kind':kind}),
+                 'completed', task, 'operator-policy', '{}', self.until))
+        common = self.git('rev-parse','--path-format=absolute','--git-common-dir')
+        receipts = [{'task_id':name, 'common':common, 'verified_delivery':True, 'proof_kind':'git_scope',
+                     'purpose':'delivery','final_commit':name} for name in
+                    ['current-fixture','prior-fixture','prior-native','unknown-fixture']]
+        self.assertEqual([r['task_id'] for r in self.auto.archive_candidates({'ready_receipts':receipts})],
+                         ['current-fixture','prior-fixture'])
+
+    def test_managed_planning_pins_updated_roadmap_without_repeating_unchanged_work(self):
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture', reuse_only=True)
+        with patch.object(self.auto, 'worker', return_value=None):
+            self.auto.tick()
+            first = self.dispatcher.db.execute("SELECT key,detail FROM autonomy_item WHERE source='planner'").fetchone()
+            self.auto.save(first['key'], 'completed', {})
+            self.auto.tick()
+            self.assertEqual(self.dispatcher.db.execute("SELECT count(*) FROM autonomy_item WHERE source='planner'").fetchone()[0],1)
+            (self.repo/'HANDOVER.md').write_text('A previously held input is now available.\n')
+            self.git('add','HANDOVER.md')
+            self.git('commit','-m','Update release dependency')
+            self.auto.tick()
+        latest = self.dispatcher.db.execute("SELECT key,detail FROM autonomy_item WHERE source='planner' ORDER BY rowid DESC").fetchone()
+        self.assertNotEqual(first['key'],latest['key'])
+        self.assertEqual(json.loads(latest['detail'])['reference_origins']['HANDOVER.md'],self.git('rev-parse','HEAD'))
+
+    def test_transient_pre_admission_failure_keeps_work_pending(self):
+        self.auto.add(self.item(),'operator-policy')
+        with patch.object(self.auto, 'worker', side_effect=DispatchError('Host resource probe failed')):
+            result = self.auto.tick()
+        self.assertEqual(result['pending_intake'],[{'key':'fix-test-one','wait':'Host resource probe failed'}])
+        self.auto.tick()
+        self.assertEqual(self.dispatcher.db.execute("SELECT state FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0],
+                         'queued')
 
     def test_approved_anchor_admits_only_the_operator_offline_review_recipe(self):
         scope = 'defensive-known-corrections'
@@ -356,6 +399,23 @@ class AutonomyTests(unittest.TestCase):
         self.api.append('ses_fixture','session.inbox.enqueued',inboxID='foreign',item={'type':'user'})
         pool=report(self.ledger,live=True,client_factory=self.dispatcher.client_factory)['pools'][0]
         self.assertEqual(pool['occupied'],1)
+
+    def test_continuous_observer_keeps_watching_a_closed_admission_window(self):
+        from runner import request_stop
+        path = self.aroot/'policy.json'
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture', until=None)
+        path.write_text(json.dumps(self.c))
+        path.chmod(0o600)
+        root = self.root/'standing-run'
+        def tick():
+            request_stop(self.ledger, root)
+            return {'phase':'paused'}
+        with patch('autonomy.Autonomy.tick', return_value={'state':'outside_window'}), patch('batch.Batch.tick', side_effect=tick):
+            self.assertEqual(run(self.ledger,run_dir=root,continuous=True,interval=1,autonomy=str(path)),0)
+        state = json.loads((root/'state.json').read_text())
+        self.assertEqual(state['phase'],'waiting')
+        self.assertEqual(state['exit_reason'],'observer_stop_requested')
+        self.assertIsNone(state['deadline'])
 
     def test_explicit_weekend_observer_window_is_supported(self):
         deadline=(self.at+timedelta(days=3)).isoformat()

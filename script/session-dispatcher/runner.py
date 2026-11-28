@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Own one bounded Batch.tick observer; never supervise or cancel agent execution."""
+"""Own one Batch.tick observer without supervising or cancelling agent execution."""
 import argparse
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -140,7 +141,7 @@ def request_stop(database, run_dir=None):
     return {'requested': value['attempt'], 'effect': 'stop observation at a tick boundary; agents and pools unchanged'}
 
 
-def run(database, *, run_dir=None, seconds=None, interval=None, until=None, autonomy=None):
+def run(database, *, run_dir=None, seconds=None, interval=None, until=None, autonomy=None, continuous=False):
     from batch import Batch, QueueBusy, timestamp
     from dispatch import Dispatcher
     root = directory(database, run_dir)
@@ -158,11 +159,17 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                 require(config.get('kind') == 'dispatcher-observer' and config.get('version') == 1,
                         'Unrecognized run directory')
                 require(config['database'] == str(Path(database).absolute()), 'Run directory belongs to another ledger')
-                require(seconds is None and until is None and (autonomy is None or autonomy == config.get('autonomy_policy')) and (interval is None or interval == config['interval']),
+                require(seconds is None and until is None and (not continuous or config.get('continuous'))
+                        and (autonomy is None or autonomy == config.get('autonomy_policy'))
+                        and (interval is None or interval == config['interval']),
                         'Restart retains the original deadline/interval; omit --seconds or use a new run directory')
             else:
-                require(until is None or seconds is None, 'Choose seconds or an absolute deadline')
-                if until is None:
+                require(sum((until is not None, seconds is not None, continuous)) <= 1,
+                        'Choose seconds, an absolute deadline or continuous observation')
+                if continuous:
+                    require(autonomy, 'Continuous observation requires an explicit autonomy policy')
+                    end = None
+                elif until is None:
                     require(type(seconds) is int and 0 <= seconds <= 86400, 'New run requires --seconds 0..86400')
                     end = datetime.now(timezone.utc) + timedelta(seconds=seconds)
                 else:
@@ -173,7 +180,9 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                 require(type(interval) is int and 1 <= interval <= 60, 'Interval must be 1..60 seconds')
                 config = {'kind': 'dispatcher-observer', 'version': 1,
                           'database': str(Path(database).absolute()), 'interval': interval,
-                          'deadline': end.isoformat()}
+                          'deadline': end.isoformat() if end else None}
+                if continuous:
+                    config['continuous'] = True
                 if autonomy:
                     config.update(autonomy_policy=str(Path(autonomy).resolve(strict=True)),
                                   autonomy_hash=hashlib.sha256(Path(autonomy).read_bytes()).hexdigest())
@@ -202,8 +211,9 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
             owner.flush()
             os.fsync(owner.fileno())
             save()
-            remaining = max(0, (timestamp(config['deadline']) - datetime.now(timezone.utc)).total_seconds())
-            deadline = time.monotonic() + remaining
+            continuous = config.get('continuous', False)
+            deadline = (float('inf') if continuous else time.monotonic() + max(
+                0, (timestamp(config['deadline']) - datetime.now(timezone.utc)).total_seconds()))
             code, reason = 2, 'observer_deadline'
             while time.monotonic() < deadline:
                 stop_path = root / 'stop.json'
@@ -252,11 +262,21 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     state['error_message'] = str(error)[:1024]
                     code, reason = 1, 'observer_error_effects_not_retried'
                     break
+                if continuous and result['phase'] not in ('running', 'draining', 'waiting'):
+                    result = {**result, 'batch_phase':result['phase'], 'phase':'waiting'}
                 state.pop('wait_reason', None)
                 state.update(heartbeat_at=now(), last_successful_tick_at=now(), phase=result['phase'],
                              ticks=state['ticks'] + 1, status='waiting')
                 save()
-                print(encoded(result), flush=True)
+                if automatic and automatic.c.get('managed_worktrees'):
+                    # Full frozen receipts remain queryable in the ledger.
+                    tasks = result.get('tasks', [])
+                    logged = {**result, 'queue_counts':dict(Counter(t['state'] for t in tasks)),
+                              'tasks':[t for t in tasks if t['state'] in ('active','pending','continuing')],
+                              'autonomy':state['autonomy']}
+                else:
+                    logged = result
+                print(encoded(logged), flush=True)
                 if result['phase'] not in ('running', 'draining', 'waiting'):
                     code = 0 if result['phase'] == 'complete' else 1 if result['phase'] == 'blocked' else 2
                     reason = 'batch_' + result['phase']
@@ -272,7 +292,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
             signal.signal(sig, handler)
 
 
-def start(database, *, run_dir=None, seconds=None, interval=None, until=None, autonomy=None):
+def start(database, *, run_dir=None, seconds=None, interval=None, until=None, autonomy=None, continuous=False):
     root = directory(database, run_dir)
     validate_directory(database, root)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -284,6 +304,8 @@ def start(database, *, run_dir=None, seconds=None, interval=None, until=None, au
     for name, value in (('--seconds', seconds), ('--interval', interval), ('--until', until), ('--autonomy', autonomy)):
         if value is not None:
             args += [name, str(value)]
+    if continuous:
+        args.append('--continuous')
     fd = os.open(root / 'observer.log', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'a') as log:
         child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -351,6 +373,7 @@ def main():
         if name in ('run', 'start'):
             command.add_argument('--seconds', type=int)
             command.add_argument('--until', help='Explicit timezone-aware observation deadline, at most seven days')
+            command.add_argument('--continuous', action='store_true', help='Keep observing across admission-window changes')
             command.add_argument('--autonomy', help='Private operator-approved refill policy')
             command.add_argument('--interval', type=int)
         if name == 'status':
@@ -360,9 +383,11 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == 'run':
-            return run(args.db, run_dir=args.run_dir, seconds=args.seconds, interval=args.interval, until=args.until, autonomy=args.autonomy)
+            return run(args.db, run_dir=args.run_dir, seconds=args.seconds, interval=args.interval, until=args.until,
+                       autonomy=args.autonomy, continuous=args.continuous)
         if args.command == 'start':
-            result = start(args.db, run_dir=args.run_dir, seconds=args.seconds, interval=args.interval, until=args.until, autonomy=args.autonomy)
+            result = start(args.db, run_dir=args.run_dir, seconds=args.seconds, interval=args.interval, until=args.until,
+                           autonomy=args.autonomy, continuous=args.continuous)
         elif args.command == 'stop':
             result = request_stop(args.db, args.run_dir)
         else:

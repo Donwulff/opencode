@@ -21,18 +21,24 @@ from runner import read_json
 from worktree_guard import connections, host_mount_paths, inspect
 
 
+PLANNING_REFERENCES = ('PLAN.md', 'HANDOVER.md')
+
+
 def policy(path):
     path = Path(path).resolve(strict=True)
     require(not path.stat().st_mode & 0o077, 'Autonomy policy must be private')
     c = read_json(path)
     require(c.get('version') == 1 and re.fullmatch(r'[a-z0-9-]{1,48}', c['id']), 'Invalid autonomy policy')
     require(type(c['backlog']) is int and c['backlog'] > 0, 'Invalid backlog')
+    c.setdefault('max_worktrees', None)
+    c.setdefault('max_tasks', None)
     require(c['max_worktrees'] is None or type(c['max_worktrees']) is int and c['max_worktrees'] >= 0,
             'Invalid max_worktrees')
     limit = c['max_tasks']
     require(limit is None or type(limit) is int and 1 <= limit <= 512, 'Invalid max_tasks')
     require(c['scopes'] and isinstance(c['scopes'], dict), 'Explicit authorized scopes required')
-    require(timestamp(c['until']).tzinfo is not None, 'Explicit autonomy deadline required')
+    require((c.get('managed_worktrees') and c.get('until') is None)
+            or timestamp(c['until']).tzinfo is not None, 'Explicit autonomy deadline required')
     require(type(c.get('reuse_only', False)) is bool, 'reuse_only must be boolean')
     require(type(c.get('sync_integrated_workers', False)) is bool, 'sync_integrated_workers must be boolean')
     for key in ('shadow_spare_only', 'native_operator_seeds_only'):
@@ -43,6 +49,11 @@ def policy(path):
     archives = c.get('archive_scopes', [])
     require(isinstance(archives,list) and set(archives)<=set(shadow_scopes)
             and (not archives or c.get('shadow_policy') and c.get('reuse_ref')), 'Archival requires reviewed scopes and a target ref')
+    reviewed_policies = c.get('archive_prior_policies', [])
+    require(isinstance(reviewed_policies, list)
+            and all(isinstance(p, str) and re.fullmatch(r'[a-z0-9-]{1,48}', p) for p in reviewed_policies)
+            and (not reviewed_policies or archives and c.get('managed_worktrees')),
+            'Prior policies require managed archival and explicit policy IDs')
     require(type(c.get('reserve_bytes',0)) is int and c.get('reserve_bytes',0)>=0,'Invalid disk reserve')
     seed_scopes = c.get('operator_seed_scopes', [])
     require(isinstance(seed_scopes, list) and all(isinstance(s, str) and s in c['scopes'] for s in seed_scopes),
@@ -152,6 +163,8 @@ class Autonomy:
             require(all(self.preflight_only(task) for task in held),
                     'Native effects in this scope require review before another execution proposal')
         commits = [self.c['base']]
+        if source == 'planner' and self.c.get('managed_worktrees'):
+            commits.insert(0, git(self.c['repository'], 'rev-parse', self.c['reuse_ref']).decode().strip())
         pending, visited = [source, *(edge['task'] for edge in value['dependencies'])], set()
         common = git(self.c['repository'],'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()
         while pending:
@@ -331,8 +344,9 @@ class Autonomy:
         for row in self.d.db.execute('SELECT name,snapshot FROM registry ORDER BY rowid DESC').fetchall():
             reg = json.loads(row['snapshot'])
             root = Path(reg['worktree'])
-            owned = (managed and root.is_relative_to(managed) and root.parent.name=='worktrees'
-                     and root.is_dir() and root.resolve()==root and reg['common']==common
+            owned = (managed and root.is_relative_to(managed) and root != managed
+                     and root != Path(self.c['repository']) and root.is_dir()
+                     and root.resolve()==root and reg['common']==common
                      and reg['connection']==self.c['connection'] and reg['model']==self.c['model'])
             binding = (root,reg['session_id'])
             if (row['name'] in explicit or owned) and binding not in seen:
@@ -502,7 +516,7 @@ class Autonomy:
             return result
 
     def maintain(self, result):
-        if self.c.get('retire_idle') and result['state']!='outside_window':
+        if self.c.get('retire_idle'):
             try:
                 retired = self.retire_surplus(report(self.d.path),self.batch.pool(self.c['pool']))
                 if retired:
@@ -516,10 +530,16 @@ class Autonomy:
             return []
         repo = self.c['repository']
         common = git(repo,'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()
-        local = {r['task_id']:json.loads(r['payload']) for r in self.d.db.execute(
-                 'SELECT task_id,payload FROM autonomy_item WHERE policy=? AND task_id IS NOT NULL',(self.c['id'],)).fetchall()}
-        eligible = {task for task,item in local.items() if item['scope'] in scopes
-                    and (item['kind']=='offline' or item['kind'] in self.c.get('native_profiles',{}))}
+        policies = {self.c['id'], *self.c.get('archive_prior_policies', [])}
+        assignments = self.d.db.execute(
+            'SELECT policy,task_id,payload FROM autonomy_item WHERE policy IN ('
+            + ','.join('?' for _ in policies) + ') AND task_id IS NOT NULL', tuple(policies))
+        eligible = set()
+        for row in assignments:
+            item = json.loads(row['payload'])
+            if item['scope'] in scopes and (item['kind'] in ('offline', 'fixture')
+                    or row['policy'] == self.c['id'] and item['kind'] in self.c.get('native_profiles', {})):
+                eligible.add(row['task_id'])
         target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
         ancestors = set(git(repo,'rev-list',target).decode().splitlines())
         interrupted = set()
@@ -527,8 +547,7 @@ class Autonomy:
             interrupted = {row[0] for row in self.d.db.execute(
                     "SELECT task_id FROM integration WHERE id GLOB 'archive_*' AND stage='merging'").fetchall()}
         return [r for r in snapshot['ready_receipts'] if r['common']==common and r['verified_delivery']
-                and r['proof_kind']=='git_scope' and (r['task_id'] in eligible or
-                r['purpose']=='planning' and r['task_id'] in local)
+                and r['proof_kind']=='git_scope' and r['task_id'] in eligible
                 and (r['final_commit'] not in ancestors or r['task_id'] in interrupted)]
 
     def archive_ready(self, candidates, cases):
@@ -576,7 +595,7 @@ class Autonomy:
         self.archive_ready(archives,cases)
         count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
         self.shadow_pending = count > 0
-        if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
+        if count < self.c.get('shadow_backlog', 2) and not self.admission_gate(at):
             cases = {c['source_task'] for c in shadow.cases()}
             cases.update(r['task_id'].removeprefix('shadow-error-') for r in self.d.db.execute(
                 "SELECT task_id FROM autonomy_seen WHERE policy=? AND task_id LIKE 'shadow-error-%'", (self.c['id'],)))
@@ -606,6 +625,12 @@ class Autonomy:
                             (self.c['id'], 'shadow-error-' + task, self.c['base'], encoded({'error':str(error)[:300]})))
                     break
 
+    def admission_gate(self, at):
+        until = self.c.get('until')
+        if until is not None and at >= timestamp(until):
+            return 'outside_window'
+        return self.batch.gate(self.c['pool'], at)
+
     def _tick(self):
         at = datetime.now(timezone.utc)
         snapshot = report(self.d.path)
@@ -620,9 +645,14 @@ class Autonomy:
             except (DispatchError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 self.shadow_issue = str(error)[:300]
         pool = self.batch.pool(self.c['pool'])
-        if at >= timestamp(self.c['until']) or self.batch.gate(pool['name'], at):
-            return {'state':'outside_window'}
-        pending = [t for t in snapshot['tasks'] if t['queue_state']=='pending' and not t['dependencies'] and t.get('purpose') not in ('shadow_review','planning')]
+        gate = self.admission_gate(at)
+        if gate:
+            return {'state':'outside_window', 'admission_gate':gate}
+        def pending_deliveries():
+            return [t for t in snapshot['tasks'] if t['queue_state']=='pending'
+                    and t['task_pool']==pool['name'] and t.get('purpose')=='delivery'
+                    and all(edge['state']=='satisfied' for edge in self.batch.dependencies.states(t['task_id']))]
+        pending = pending_deliveries()
         if len(pending) >= self.c['backlog']: return {'state':'backlog_ready'}
         rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state='pending' ORDER BY rowid", (self.c['id'],)).fetchall()
         if not rows and self.task_budget_reached():
@@ -634,11 +664,16 @@ class Autonomy:
             # clock ticks, planning completions and unchanged blocks cannot.
             progress = sorted((r['task_id'], r['final_commit']) for r in snapshot['ready_receipts']
                               if r.get('purpose', 'delivery')=='delivery')
+            if self.c.get('managed_worktrees'):
+                target = git(self.c['repository'], 'rev-parse', self.c['reuse_ref']).decode().strip()
+                inputs = [git(self.c['repository'], 'rev-parse', target + ':' + path).decode().strip()
+                          for path in PLANNING_REFERENCES]
+                progress = [progress, inputs, self.c['scopes']]
             key = 'propose-' + digest(progress)[:20]
             if not self.d.db.execute('SELECT 1 FROM autonomy_item WHERE policy=? AND key=?', (self.c['id'],key)).fetchone():
                 self.add({'key':key,'scope':next(iter(self.c['scopes'])),'kind':'offline',
                           'objective':'PLANNING ONLY: inspect the pinned roadmap and completed task records. Propose independent implementation, portable-regression or release-engineering follow-ups within the authorized scopes. Read existing evidence first; do not reopen closed gates, repeat reports, launch discovery or create work merely to fill capacity. Return an empty tasks list and precise reason if no useful unblocked work remains.',
-                          'references':['PLAN.md','HANDOVER.md'],'dependencies':[]}, 'planner')
+                          'references':list(PLANNING_REFERENCES),'dependencies':[]}, 'planner')
                 rows=self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND key=?", (self.c['id'],key)).fetchall()
         for row in rows[:max(0,self.c['backlog']-len(pending))]:
             task='auto-'+digest([self.c['id'],row['key']])[:24]
@@ -668,8 +703,18 @@ class Autonomy:
                                    purpose='planning' if row['source']=='planner' else 'delivery')
                 self.save(row['key'],'queued',detail,task)
                 snapshot=report(self.d.path)
-                pending = [t for t in snapshot['tasks'] if t['queue_state']=='pending' and t['task_pool']==pool['name']]
+                pending = pending_deliveries()
             except (DispatchError,OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError) as error:
+                current = self.d.db.execute('SELECT state FROM autonomy_item WHERE policy=? AND key=?',
+                                            (self.c['id'], row['key'])).fetchone()[0]
+                if current == 'pending':
+                    self.save(row['key'], 'pending', {'wait':str(error)[:300]})
+                    break
                 self.save(row['key'],'held',{**detail,'error':str(error)[:500]},task)
         states=dict(self.d.db.execute('SELECT state,count(*) FROM autonomy_item WHERE policy=? GROUP BY state',(self.c['id'],)))
-        return {'state':'observing','items':states,'authority':'No release or prerequisite approval'}
+        result = {'state':'observing','items':states,'authority':'No release or prerequisite approval'}
+        if states.get('pending'):
+            result['pending_intake'] = [{'key':row['key'], 'wait':json.loads(row['detail']).get('wait')}
+                                        for row in self.d.db.execute(
+                                            "SELECT key,detail FROM autonomy_item WHERE policy=? AND state='pending'", (self.c['id'],))]
+        return result

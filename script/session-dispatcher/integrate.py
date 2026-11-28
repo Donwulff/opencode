@@ -299,19 +299,28 @@ class Integration:
         """Archive an approved evidence record. Never accept a release prerequisite."""
         with self.lock():
             task = self.d.task(task_id)
-            unit = self.life.result(task_id)
+            unit = self.life.unit(task_id)
+            source = json.loads(task['registry'])
             target = identity(target_root)
-            source = identity(task['worktree'])
             require(target['branch']==target_ref and not target['status'] and target['common']==source['common']
                     and target['worktree']!=source['worktree'], 'Archive target is not the clean pinned branch')
             self.target_available(target, task)
-            for local in (source,target):
-                require(not any((Path(local['git_dir']) / name).exists() for name in
-                        ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')),
-                        'An unfinished Git operation requires reconciliation')
-            proof = unit['task']['verification']
-            tip = unit['learning']['detail']['final_commit']
-            require(source['head']==tip,'Archive source moved')
+            require(not any((Path(target['git_dir']) / name).exists() for name in
+                    ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')),
+                    'An unfinished Git operation requires reconciliation')
+            require(task['state']=='verified' and unit['stage']=='ready',
+                    'Archive requires verified task and accounted learning')
+            proof = json.loads(task['verification'])
+            tip = unit['detail']['final_commit']
+            require(proof['kind']=='git_scope' and proof['base']==source['head']
+                    and tip==(unit['detail'].get('learning_commit') or proof['commit'])
+                    and all(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', value)
+                            for value in (proof['base'], proof['commit'], tip))
+                    and git(target_root, 'rev-parse', proof['commit']+'^{tree}').decode().strip()==proof['tree'],
+                    'Frozen archive receipt disagrees with Git')
+            for older, newer in ((proof['base'], proof['commit']), (proof['commit'], tip)):
+                require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',older,newer],
+                        capture_output=True).returncode==0, 'Frozen archive receipt ancestry disagrees')
             iid = 'archive_'+digest([task_id,tip,target_ref])[:32]
             previous = self.d.db.execute('SELECT stage FROM integration WHERE id=?',(iid,)).fetchone()
             if previous:
