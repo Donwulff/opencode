@@ -800,6 +800,13 @@ The command checks the admission identity, sequence, terminal event, file
 effects and session binding. It preserves the queue hold and branch lease.
 New session activity counts against capacity again.
 
+For a held restart following an attributed success, `defer-idle
+--effects-through CURSOR` records an inference-only deferral after the restart
+reaches its own retained successful terminal event and the session is idle.
+It checks the retained events against the already reconciled prefix and keeps
+the exact held task cursor, hazard, worktree lease and review requirement.
+Tool effects still require review. Future activity restores the reservation.
+
 Queue states: the runner processes `pending` (admission), `active` (observation)
 and `continuing` (handoff) rows each tick. Holds and admission/recovery errors
 are scoped to their assignment and dependent tasks. Independent work continues

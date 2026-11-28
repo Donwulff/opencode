@@ -223,6 +223,37 @@ class BatchTests(unittest.TestCase):
         self.api.sessions[sid]['active'] = True
         self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
 
+    def test_held_restart_releases_only_inference_at_an_exact_terminal_cursor(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        sid = 'ses_fixture'
+        self.api.finish(sid)
+        started = self.api.append(sid,'session.execution.started')
+        self.api.append(sid,'session.step.started')
+        self.batch.tick(self.at)
+        self.assertEqual(self.life.unit('doc-1')['stage'],'needs_review')
+        original = dict(self.dispatcher.task('doc-1'))
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
+        tool = self.api.append(sid,'session.tool.called')
+        with self.assertRaisesRegex(DispatchError,'successful terminal'):
+            self.batch.defer_idle('doc-1','Keep effects held',effects_through=tool['durable']['seq'])
+        terminal = self.api.append(sid,'session.execution.succeeded')['durable']['seq']
+        started['data']['unexpected'] = True
+        with self.assertRaisesRegex(DispatchError,'history differs'):
+            self.batch.defer_idle('doc-1','Keep effects held',effects_through=terminal)
+        del started['data']['unexpected']
+
+        result = self.batch.defer_idle('doc-1','Keep effects held',effects_through=terminal)
+        self.assertEqual(result['queue_state'],'blocked')
+        self.assertEqual(dict(self.dispatcher.task('doc-1')),original)
+        self.assertEqual(self.life.unit('doc-1')['stage'],'needs_review')
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        with self.assertRaisesRegex(DispatchError,'reserves'):
+            self.approve()
+        self.api.append(sid,'session.execution.started')
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
     def test_outside_window_and_external_occupancy(self):
         self.enqueue()
         result = self.batch.tick(self.at + timedelta(hours=2))

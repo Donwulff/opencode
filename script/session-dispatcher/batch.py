@@ -23,6 +23,7 @@ class QueueBusy(DispatchError):
 
 IDLE_DEFERRAL = "Deferred with settled idle session: "
 MISSING_TERMINAL = "No attributable terminal completion; inspect actual Git/effects"
+RESTARTED_EXECUTION = "Execution restarted; repeated effects require review"
 
 
 def stopped_without_terminal(db, task):
@@ -45,10 +46,8 @@ def settled_idle(client, task):
     return False
 
 
-def tool_free_tail(client, task, through):
-    """Pin one completed follow-on exchange without accepting the held delivery."""
-    cursor, sid = task['cursor'], task['session_id']
-    require(0 < through - cursor <= 64, 'Bound the exact follow-on exchange')
+def retained_tail(client, sid, cursor, through, limit):
+    require(0 < through - cursor <= limit, 'Bound the exact follow-on exchange')
     events = list(client.events(sid, cursor))
     require(events and events[-1].get('type') == 'log.synced'
             and events[-1].get('aggregateID') == sid and events[-1].get('seq') == through,
@@ -61,6 +60,13 @@ def tool_free_tail(client, task, through):
     ids = [e.get('id') for e in events]
     require(all(isinstance(value,str) and value.startswith('evt_') for value in ids)
             and len(set(ids))==len(ids), 'Follow-on event IDs differ')
+    return events
+
+
+def tool_free_tail(client, task, through):
+    """Pin one completed follow-on exchange without accepting the held delivery."""
+    sid = task['session_id']
+    events = retained_tail(client, sid, task['cursor'], through, 64)
     types = [e['type'] for e in events]
     require(types[:3] == ['session.inbox.enqueued','session.execution.started','session.inbox.delivered']
             and types[-1:] == ['session.execution.succeeded'] and types[3:-1].count('session.step.ended')==1,
@@ -75,6 +81,29 @@ def tool_free_tail(client, task, through):
     require(set(types[3:-1]) <= allowed and all(e['data'].get('files') == [] for e in events
             if e['type']=='session.step.ended'), 'Follow-on may have tool or file effects')
     require(client.idle(sid) and client.tail(sid) == through, 'Follow-on session changed')
+    return digest(events)
+
+
+def restarted_hold(task):
+    return (task['state']=='uncertain' and task['hazard']==RESTARTED_EXECUTION
+            and task['terminal']=='succeeded' and task['issue'] is None
+            and task['enqueued'] and task['delivered'] and task['delivery_run'] is not None
+            and task['run_start'] is not None and task['delivery_run']<task['run_start']<=task['cursor'])
+
+
+def settled_restart_tail(db, client, task, through):
+    """Confirm a held restart has ended without changing delivery attribution or effects."""
+    start, cursor, sid = task['run_start'], task['cursor'], task['session_id']
+    require(through>cursor and client.idle(sid), 'Restart tail is not settled')
+    events = retained_tail(client, sid, start-1, through, 512)
+    execution = [e['type'] for e in events if e['type'].startswith('session.execution.')]
+    require(execution==['session.execution.started','session.execution.succeeded']
+            and events[-1]['type']=='session.execution.succeeded', 'Restart lacks one exact successful terminal event')
+    observed = db.execute('SELECT seq,hash FROM observed WHERE task_id=? AND seq BETWEEN ? AND ? ORDER BY seq',
+                          (task['id'],start,cursor)).fetchall()
+    require([tuple(row) for row in observed]==[(e['durable']['seq'],digest(e)) for e in events[:cursor-start+1]],
+            'Restart event history differs from the held task')
+    require(settled_idle(client,{**dict(task),'cursor':through}), 'Restart session changed')
     return digest(events)
 
 
@@ -105,12 +134,16 @@ def inference_held(db, row, client):
         except DispatchError:
             pass  # Missing retention, foreign input or uncertainty retains capacity.
     queued = db.execute("SELECT state,issue FROM queued WHERE task_id=?", (row["id"],)).fetchone()
-    if queued and queued['state']=='blocked' and row['state']=='completed' and row['terminal']=='succeeded' \
-            and row['issue'] is None and row['hazard'] is None:
+    completed_hold = (row['state']=='completed' and row['terminal']=='succeeded'
+                      and row['issue'] is None and row['hazard'] is None)
+    if queued and queued['state']=='blocked' and (completed_hold or restarted_hold(row)):
         held = db.execute("""SELECT detail FROM unit WHERE task_id=? AND stage='needs_review'
             AND fork_id IS NULL AND child_id IS NULL""",(row['id'],)).fetchone()
         receipt = json.loads(held[0]).get('inference_deferral',{}) if held else {}
-        if receipt.get('session')==row['session_id'] and receipt.get('cursor')==row['cursor'] \
+        restart = receipt.get('restart')
+        receipt_matches_hold = (completed_hold if restart is None
+                                else restarted_hold(row) and restart==row['run_start'])
+        if receipt_matches_hold and receipt.get('session')==row['session_id'] and receipt.get('cursor')==row['cursor'] \
                 and type(receipt.get('through')) is int and receipt['through']>row['cursor']:
             return not settled_idle(client, {**dict(row),'cursor':receipt['through']})
     if queued is None and stopped_without_terminal(db, row):
@@ -275,8 +308,9 @@ class Batch:
             self.save(task_id, 'deferred', reason)
         return self.status()
 
-    def defer_idle(self, task_id, reason, *, through=None):
+    def defer_idle(self, task_id, reason, *, through=None, effects_through=None):
         require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
+        require(through is None or effects_through is None, 'Select one held tail proof')
         with self.lock():
             queued = self.d.db.execute("SELECT state,issue FROM queued WHERE task_id=?", (task_id,)).fetchone()
             require(queued and (queued['state'] in ('active','blocked') or
@@ -285,18 +319,25 @@ class Batch:
             unit = self.life.unit(task_id)
             require(unit['stage'] in ('task','needs_review') and not unit['fork_id'] and not unit['child_id'],
                     "An unfinished learning unit cannot be deferred here")
-            if through is not None:
+            if through is not None or effects_through is not None:
                 task = self.d.task(task_id)
-                require(queued['state']=='blocked' and unit['stage']=='needs_review'
-                        and task['state']=='completed' and task['terminal']=='succeeded'
-                        and task['enqueued'] and task['delivered'] and not task['hazard'] and not task['issue'],
-                        'A completed delivery with a separate review hold is required')
+                require(queued['state']=='blocked' and unit['stage']=='needs_review', 'A separate review hold is required')
                 reg = json.loads(task['registry'])
                 client = self.d.client_factory(reg['connection'])
                 self.d.check_binding(reg,client)
-                proof = tool_free_tail(client,task,through)
+                if effects_through is not None:
+                    require(restarted_hold(task), 'An attributed completion followed by a held restart is required')
+                    through = effects_through
+                    proof = settled_restart_tail(self.d.db,client,task,through)
+                else:
+                    require(task['state']=='completed' and task['terminal']=='succeeded' and task['enqueued']
+                            and task['delivered'] and not task['hazard'] and not task['issue'],
+                            'A completed delivery is required')
+                    proof = tool_free_tail(client,task,through)
                 receipt = {'session':task['session_id'],'cursor':task['cursor'],'through':through,
                            'event_hash':proof,'reason':reason,'recorded_at':now()}
+                if effects_through is not None:
+                    receipt['restart'] = task['run_start']
                 with self.d.atomic():
                     self.life.save(task_id,'needs_review',inference_deferral=receipt)
                 return {'task_id':task_id,'queue_state':'blocked','inference_deferral':receipt}
@@ -489,7 +530,9 @@ def main():
     idle = commands.add_parser('defer-idle')
     idle.add_argument('task_id')
     idle.add_argument('--reason', required=True)
-    idle.add_argument('--through', type=int, help='Exact tool-free follow-on cursor for a completed review hold')
+    held_tail = idle.add_mutually_exclusive_group()
+    held_tail.add_argument('--through', type=int, help='Exact tool-free follow-on cursor for a completed review hold')
+    held_tail.add_argument('--effects-through', type=int, help='Exact closed restart cursor, preserving the effects hold')
     status = commands.add_parser("status")
     status.add_argument("--review-ready", action="store_true", help="Read-only unmerged frozen receipt handoff")
     status.add_argument("--repository", help="Target repository for --review-ready")
@@ -536,7 +579,7 @@ def main():
         elif args.command == 'defer':
             result = batch.defer_pending(args.task_id, args.reason)
         elif args.command == 'defer-idle':
-            result = batch.defer_idle(args.task_id, args.reason, through=args.through)
+            result = batch.defer_idle(args.task_id, args.reason, through=args.through, effects_through=args.effects_through)
         elif args.command == "status":
             result = batch.status()
         elif args.command == "tick":
