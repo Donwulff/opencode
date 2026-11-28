@@ -11,13 +11,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 
 from batch import Batch, QueueBusy, timestamp
 from dispatch import DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
-from worktree_guard import connections, inspect
+from worktree_guard import connections, host_mount_paths, inspect
 
 
 def policy(path):
@@ -25,8 +26,9 @@ def policy(path):
     require(not path.stat().st_mode & 0o077, 'Autonomy policy must be private')
     c = read_json(path)
     require(c.get('version') == 1 and re.fullmatch(r'[a-z0-9-]{1,48}', c['id']), 'Invalid autonomy policy')
-    for key, low, high in [('backlog', 1, 32), ('max_worktrees', 0, 64)]:
-        require(type(c[key]) is int and low <= c[key] <= high, 'Invalid ' + key)
+    require(type(c['backlog']) is int and c['backlog'] > 0, 'Invalid backlog')
+    require(c['max_worktrees'] is None or type(c['max_worktrees']) is int and c['max_worktrees'] >= 0,
+            'Invalid max_worktrees')
     limit = c['max_tasks']
     require(limit is None or type(limit) is int and 1 <= limit <= 512, 'Invalid max_tasks')
     require(c['scopes'] and isinstance(c['scopes'], dict), 'Explicit authorized scopes required')
@@ -38,14 +40,27 @@ def policy(path):
     shadow_scopes = c.get('shadow_scopes', list(c['scopes']))
     require(isinstance(shadow_scopes, list) and all(s in c['scopes'] for s in shadow_scopes),
             'Shadow scopes must be authorized autonomy scopes')
+    archives = c.get('archive_scopes', [])
+    require(isinstance(archives,list) and set(archives)<=set(shadow_scopes)
+            and (not archives or c.get('shadow_policy') and c.get('reuse_ref')), 'Archival requires reviewed scopes and a target ref')
+    require(type(c.get('reserve_bytes',0)) is int and c.get('reserve_bytes',0)>=0,'Invalid disk reserve')
     seed_scopes = c.get('operator_seed_scopes', [])
     require(isinstance(seed_scopes, list) and all(isinstance(s, str) and s in c['scopes'] for s in seed_scopes),
             'Operator-seed scopes must be authorized autonomy scopes')
     excluded = c.get('excluded_work', {})
     require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
             'Excluded work requires an operator reason')
-    require(not c.get('sync_integrated_workers') or c.get('reuse_only'), 'Guarded sync requires reuse-only policy')
-    if c.get('reuse_only'):
+    managed = c.get('managed_worktrees')
+    if managed is not None:
+        path = Path(managed).resolve(strict=True)
+        require(path.is_dir() and path.is_absolute() and Path(managed) == path,
+                'Pin the existing dispatcher worktree registry root')
+    if c.get('retire_idle'):
+        require(managed and isinstance(c.get('podman_socket'),str) and Path(c['podman_socket']).is_absolute(),
+                'Retirement requires a managed root and the host container service')
+    require(not c.get('sync_integrated_workers') or c.get('reuse_only') or managed,
+            'Guarded synchronization requires approved worker ownership')
+    if c.get('reuse_only') or managed:
         ref = c.get('reuse_ref')
         require(isinstance(ref, str) and ref.startswith('refs/heads/')
                 and subprocess.run(['git', 'check-ref-format', ref], capture_output=True).returncode == 0,
@@ -132,6 +147,8 @@ class Autonomy:
             queued = self.d.db.execute('SELECT spec FROM queued WHERE task_id=?',(source_id,)).fetchone()
             if queued:
                 pending.extend(edge['task'] for edge in json.loads(queued[0]).get('dependencies',[]))
+        if self.c.get('managed_worktrees'):
+            commits.append(git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip())
         origins = {}
         for path in value['references']:
             for commit in commits:
@@ -237,44 +254,157 @@ class Autonomy:
         self.worker_sync = None
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
         receipts = snapshot['ready_receipts']
-        reusable_base = git(self.c['repository'], 'rev-parse', self.c['reuse_ref'] + '^{commit}').decode().strip() if self.c.get('reuse_only') else self.c['base']
-        for name in self.c['workers']:
-            row = self.d.db.execute('SELECT snapshot FROM registry WHERE name=?', (name,)).fetchone()
-            if not row: continue
-            reg = json.loads(row[0]); root = reg['worktree']
+        reuse = self.c.get('reuse_only') or self.c.get('managed_worktrees')
+        reusable_base = git(self.c['repository'], 'rev-parse', self.c['reuse_ref'] + '^{commit}').decode().strip() if reuse else self.c['base']
+        for name, reg in self.worker_registrations():
+            root = reg['worktree']
             if root in busy or root in self.c['protected_worktrees']: continue
-            local = identity(root)
-            if local['status'] or not self.activity(root): continue
             try:
-                self.d.check_lease(local)
-                client = self.d.client_factory(reg['connection'])
-                self.d.check_binding(reg, client)
-                require(client.idle(reg['session_id']), 'Native session busy')
+                local = identity(root)
+                if local['status'] or local['common'] != reg['common'] or local['branch'] != reg['branch']:
+                    continue
                 # Never advance a delivered unit's branch before content review.
                 require(all(subprocess.run(['git', '-C', root, 'merge-base', '--is-ancestor', r['final_commit'], reusable_base],
                                            capture_output=True).returncode == 0
                             for r in receipts if any(t['task_id']==r['task_id'] and t['worktree']==root for t in snapshot['tasks'])), 'Unintegrated deliverable retains its branch')
                 require(reg['model'] == self.c['model'], 'Model drift')
-                if self.c.get('reuse_only'):
+                if not self.activity(root): continue
+                self.d.check_lease(local)
+                client = self.d.client_factory(reg['connection'])
+                self.d.check_binding(reg, client)
+                require(client.idle(reg['session_id']), 'Native session busy')
+                if reuse:
                     self.sync_worker(root,local,reusable_base,reg,client)
                 else:
                     require(local['head'] == reusable_base, 'Reuse requires the approved base')
                 return name, reg
-            except DispatchError:
+            except (DispatchError, OSError):
                 continue
         return None
+
+    def worker_registrations(self):
+        explicit = set(self.c['workers'])
+        managed = Path(self.c['managed_worktrees']) if self.c.get('managed_worktrees') else None
+        common = (git(self.c['repository'],'rev-parse','--path-format=absolute','--git-common-dir')
+                  .decode().strip() if managed else None)
+        seen = set()
+        for row in self.d.db.execute('SELECT name,snapshot FROM registry ORDER BY rowid DESC').fetchall():
+            reg = json.loads(row['snapshot'])
+            root = Path(reg['worktree'])
+            owned = (managed and root.is_relative_to(managed) and root.parent.name=='worktrees'
+                     and root.is_dir() and root.resolve()==root and reg['common']==common
+                     and reg['connection']==self.c['connection'] and reg['model']==self.c['model'])
+            if (row['name'] in explicit or owned) and root not in seen:
+                seen.add(root)
+                yield row['name'], reg
+
+    def checkout_fits(self):
+        if not self.c.get('managed_worktrees'):
+            return True
+        entries = git(self.c['repository'],'ls-tree','-r','-l','-z',self.c['reuse_ref']).split(b'\0')[:-1]
+        usage = os.statvfs(self.c['root'])
+        # Account for filesystem blocks, file metadata, index and directory entries.
+        block = usage.f_frsize
+        sizes = [record.split(b'\t',1)[0].split()[-1] for record in entries]
+        checkout_bytes = sum(((int(size)+block-1)//block+1)*block for size in sizes if size.isdigit())
+        return (shutil.disk_usage(self.c['root']).free >= checkout_bytes + self.c.get('reserve_bytes', 0)
+                and (not usage.f_files or usage.f_favail >= len(entries)*2))
+
+    def retire_surplus(self, snapshot, pool):
+        """Reclaim clean integrated checkouts; Git retains the branch and evidence."""
+        repo = self.c['repository']
+        busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
+        target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
+        receipts = {t['task_id']:t for t in snapshot['ready_receipts'] if t['verified_delivery']}
+        seen = {}
+        for t in snapshot['tasks']:
+            seen.setdefault(t['worktree'],[]).append(t['task_id'])
+        eligible = []
+        for _,reg in self.worker_registrations():
+            root = reg['worktree']
+            if root in busy or root in self.c['protected_worktrees'] or not seen.get(root):
+                continue
+            try:
+                local = identity(root)
+                if local['status'] or git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
+                    continue
+                if not all(t in receipts and subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',
+                            receipts[t]['final_commit'],target],capture_output=True).returncode==0 for t in seen[root]):
+                    continue
+                if subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',local['head'],target],
+                                  capture_output=True).returncode==0:
+                    eligible.append((reg,local))
+            except (DispatchError,OSError):
+                continue
+        spares = pool['capacity']-pool['external']
+        if len(eligible) <= (spares if self.checkout_fits() else 0):
+            return
+        journal = Path(self.c['root'])/'retirement-receipts.jsonl'
+        records = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
+        unresolved = {entry['worktree']:entry['stage'] for entry in records}
+        def append(value):
+            fd = os.open(journal,os.O_WRONLY|os.O_CREAT|os.O_APPEND|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'a') as out:
+                out.write(encoded(value)+'\n')
+                out.flush()
+                os.fsync(out.fileno())
+        def is_mounted(path, mount_tables):
+            mounts, binds = mount_tables
+            return any(m.is_relative_to(path) for m in mounts|binds) or any(path.is_relative_to(b) for b in binds)
+        mounts = host_mount_paths(self.c['podman_socket'])
+        for reg,local in reversed(eligible):
+            root = local['worktree']
+            path = Path(root)
+            if root in unresolved or is_mounted(path,mounts):
+                continue
+            # Don't retire a tracked input route or a manually claimed campaign lane.
+            refs = [self.c['reuse_ref'], *git(repo,'for-each-ref','--format=%(refname)',
+                                             'refs/review-campaigns').decode().splitlines()]
+            if subprocess.run(['git','-C',repo,'grep','-F','-q','-e',root,*refs,'--'],capture_output=True).returncode!=1:
+                continue
+            with self.batch.lock():
+                if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
+                    continue
+                if self.d.db.execute("SELECT 1 FROM queued WHERE state IN ('pending','active','blocked','continuing') AND instr(spec,?) LIMIT 1",
+                                     (root,)).fetchone():
+                    continue
+                self.d.check_lease(local)
+                client = self.d.client_factory(reg['connection'])
+                self.d.check_binding(reg,client)
+                if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
+                    continue
+                if any((Path(local['git_dir'])/name).exists() for name in
+                       ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
+                    continue
+                if git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
+                    continue
+                if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local:
+                    continue
+                intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now()}
+                append({**intent,'stage':'retiring'})
+                result=subprocess.run(['git','-C',repo,'worktree','remove','--',root],capture_output=True,timeout=45)
+                require(result.returncode==0 and not path.exists()
+                        and git(repo,'rev-parse',local['branch']).decode().strip()==local['head'],
+                        'Retirement outcome requires review; history retained')
+                append({**intent,'stage':'retired','retired_at':now()})
+                return intent
 
     def new_worker(self, key, task):
         require(not self.c.get('reuse_only'), 'Reuse-only policy forbids creating worktrees')
         used = self.d.db.execute("SELECT count(*) FROM autonomy_item WHERE policy=? AND json_extract(detail,'$.new_worktree') IS NOT NULL",
                                  (self.c['id'],)).fetchone()[0]
-        require(used < self.c['max_worktrees'], 'Unreviewed-worktree capacity reached; integration required')
+        limit = self.c['max_worktrees']
+        require(limit is None or used < limit, 'Unreviewed-worktree capacity reached; integration required')
+        require(self.checkout_fits(), 'Insufficient filesystem space or inodes for a checkout')
         root = Path(self.c['root']) / task
         require(not root.exists(), 'Unexpected existing worker; inspect before recovery')
         sid = 'ses_auto' + digest([self.c['id'], key])[:24]
         detail = {'new_worktree': str(root), 'session_id': sid}
         self.save(key, 'preparing', detail, task)  # Durable intent before filesystem/API effects.
-        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', '-b', task, str(root), self.c['base']],
+        base = self.c['base']
+        if self.c.get('managed_worktrees'):
+            base = git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip()
+        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', '-b', task, str(root), base],
                        check=True, capture_output=True)
         self.save(key, 'creating_session', detail)
         client = self.d.client_factory(self.c['connection'])
@@ -315,17 +445,65 @@ class Autonomy:
             except BlockingIOError: raise DispatchError('Another autonomy writer owns this policy') from None
             self.shadow_issue = None
             self.shadow_pending = False
+            self.archives = []
             result = self._tick()
             if self.shadow_issue:
                 result['shadow_issue'] = self.shadow_issue
             if self.shadow_pending:
                 result['shadow_pending'] = True
+            if self.archives:
+                result['archives'] = self.archives
+            if self.c.get('retire_idle') and result['state']!='outside_window':
+                try:
+                    retired = self.retire_surplus(report(self.d.path),self.batch.pool(self.c['pool']))
+                    if retired:
+                        result['retired'] = retired
+                except (DispatchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
+                    result['cleanup_wait'] = type(error).__name__ + ': ' + str(error)[:200]
             return result
+
+    def archive_candidates(self, snapshot):
+        scopes = self.c.get('archive_scopes',[])
+        if not scopes:
+            return []
+        repo = self.c['repository']
+        common = git(repo,'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()
+        local = {r['task_id']:json.loads(r['payload']) for r in self.d.db.execute(
+                 'SELECT task_id,payload FROM autonomy_item WHERE policy=? AND task_id IS NOT NULL',(self.c['id'],)).fetchall()}
+        eligible = {task for task,item in local.items() if item['scope'] in scopes
+                    and (item['kind']=='offline' or item['kind'] in self.c.get('native_profiles',{}))}
+        target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
+        return [r for r in snapshot['ready_receipts'] if r['common']==common and r['verified_delivery']
+                and r['proof_kind']=='git_scope' and (r['task_id'] in eligible or
+                r['purpose']=='planning' and r['task_id'] in local)
+                and subprocess.run(['git','-C',repo,'merge-base','--is-ancestor',r['final_commit'],target],
+                                   capture_output=True).returncode==1]
+
+    def archive_ready(self, candidates, cases):
+        from integrate import Integration
+        by_source = {c['source_task']:c for c in cases if c['stage']=='complete'}
+        repo = self.c['repository']
+        ready = [r for r in candidates if r['purpose']=='planning' or r['task_id'] in by_source]
+        if not ready or not self.activity(repo):
+            return
+        integration = Integration(self.d)
+        for r in ready:
+            task = r['task_id']
+            case = by_source.get(task)
+            if case and (case.get('effective_assessment')!='routine' or case.get('disagreement')):
+                continue
+            try:
+                result = integration.archive(task,repo,self.c['reuse_ref'],case,planning=r['purpose']=='planning')
+                self.archives.append({'task_id':task,'stage':result['stage']})
+            except (DispatchError,OSError,ValueError,KeyError,TypeError) as error:
+                self.archives.append({'task_id':task,'stage':'held','issue':str(error)[:240]})
 
     def tick_shadow(self, snapshot, at):
         from shadow import Shadow, policy as shadow_policy
         shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
-        shadow.collect()
+        cases = shadow.collect()
+        archives = self.archive_candidates(snapshot)
+        self.archive_ready(archives,cases)
         count = self.d.db.execute("SELECT count(*) FROM queued WHERE state IN ('pending','active') AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()[0]
         self.shadow_pending = count > 0
         if count < self.c.get('shadow_backlog', 2) and at < timestamp(self.c['until']):
@@ -337,14 +515,15 @@ class Autonomy:
                 r['task_id'] for r in self.d.db.execute(
                     "SELECT task_id,payload FROM autonomy_item WHERE policy=?", (self.c['id'],))
                 if json.loads(r['payload'])['scope'] in scopes}
-            candidates = self.c.get('shadow_seeds', []) + [r['task_id'] for r in snapshot['ready_receipts']
-                if r.get('purpose', 'delivery') == 'delivery' and r['task_id'].startswith('auto-')
-                and (eligible is None or r['task_id'] in eligible)]
+            candidates = self.c.get('shadow_seeds', []) + (
+                [r['task_id'] for r in archives if r['purpose']=='delivery'] if self.c.get('archive_scopes') else
+                [r['task_id'] for r in snapshot['ready_receipts'] if r.get('purpose','delivery')=='delivery'
+                 and r['task_id'].startswith('auto-') and (eligible is None or r['task_id'] in eligible)])
             for task in candidates:
                 if task not in cases:
                     try:
                         historical = self.c.get('shadow_references', {}).get(task)
-                        case = shadow.capture(task, target=historical.get('target') if historical else self.c['base'],
+                        case = shadow.capture(task, target=historical.get('target') if historical else self.c.get('reuse_ref',self.c['base']),
                                               kind='cold_replay' if task in self.c.get('shadow_seeds', []) else 'forward')
                         self.shadow_pending |= case['stage'] == 'queued'
                         if historical and not case.get('reference'):
@@ -405,6 +584,11 @@ class Autonomy:
                     if self.c.get('reuse_only'):
                         self.save(row['key'], 'pending', {'wait':'approved_worktree_unavailable'})
                         break  # Preserve intake; integration/sync can make an existing worker eligible.
+                    if self.c.get('managed_worktrees') and (
+                            self.batch.availability(pool['name'], at) or
+                            len(pending) >= pool['capacity']-pool['external'] or not self.checkout_fits()):
+                        self.save(row['key'], 'pending', {'wait':'checkout_resource_or_admission'})
+                        break
                     name,reg,detail=self.new_worker(row['key'],task)
                 item=json.loads(row['payload'])
                 learning={**self.c['learning'],'model':self.c['model']}
@@ -414,7 +598,8 @@ class Autonomy:
                                    purpose='planning' if row['source']=='planner' else 'delivery')
                 self.save(row['key'],'queued',detail,task)
                 snapshot=report(self.d.path)
+                pending = [t for t in snapshot['tasks'] if t['queue_state']=='pending' and t['task_pool']==pool['name']]
             except (DispatchError,OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError) as error:
                 self.save(row['key'],'held',{**detail,'error':str(error)[:500]},task)
         states=dict(self.d.db.execute('SELECT state,count(*) FROM autonomy_item WHERE policy=? GROUP BY state',(self.c['id'],)))
-        return {'state':'observing','items':states,'authority':'No integration or prerequisite approval'}
+        return {'state':'observing','items':states,'authority':'No release or prerequisite approval'}

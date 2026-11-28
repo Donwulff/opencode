@@ -24,7 +24,9 @@ def policy(path):
     p = Path(path).resolve(strict=True)
     require(not p.stat().st_mode & 0o077, 'Shadow policy must be private')
     c = read_json(p)
-    require(c.get('version') == 1 and type(c['max_cases']) is int and 1 <= c['max_cases'] <= (10000 if c.get('continuous') else 10)
+    count = c['max_cases']
+    require(c.get('version') == 1 and (count is None and c.get('continuous') or
+            type(count) is int and 1 <= count <= (10000 if c.get('continuous') else 10))
             and type(c['max_disagreements']) is int and 1 <= c['max_disagreements'] <= 3, 'Bounded shadow trial required')
     require(type(c.get('continuous', False)) is bool, 'Explicit continuous flag required')
     if c.get('continuous'):
@@ -85,7 +87,7 @@ class Shadow:
         existing = next((x for x in self.cases() if x['id'] == case_id), None)
         if existing:
             return existing  # Interrupted setup stays held: no filesystem/native-effect replay.
-        require(len(self.cases()) < self.c['max_cases'], 'Shadow case budget reached')
+        require(self.c['max_cases'] is None or len(self.cases()) < self.c['max_cases'], 'Shadow case budget reached')
         require(not self.c.get('continuous') or datetime.now(timezone.utc) < timestamp(self.c['until']), 'Shadow window closed')
         require(self.c.get('continuous') or sum(bool(x.get('disagreement')) for x in self.cases()) < self.c['max_disagreements'], 'Shadow disagreement stop reached')
         repo = self.c['repository']
@@ -202,7 +204,7 @@ class Shadow:
     def _collect(self):
         for case in self.cases():
             row = self.d.db.execute('SELECT state FROM queued WHERE task_id=?',(case['shadow_task'],)).fetchone()
-            if not row or row[0]!='ready': continue
+            if case['stage'] in ('complete','needs_review') or not row or row[0]!='ready': continue
             unit = self.d.db.execute('SELECT detail FROM unit WHERE task_id=?',(case['shadow_task'],)).fetchone()
             task = self.d.task(case['shadow_task']);proof = json.loads(task['verification']);tip = proof['commit']
             try:
@@ -227,7 +229,7 @@ def cycle(path):
     c = policy(path);d = Dispatcher(c['database'])
     try:
         s = Shadow(d,c);s.collect()
-        if len(s.cases())<c['max_cases'] and (c.get('continuous') or sum(bool(x.get('disagreement')) for x in s.cases())<c['max_disagreements']):
+        if (c['max_cases'] is None or len(s.cases())<c['max_cases']) and (c.get('continuous') or sum(bool(x.get('disagreement')) for x in s.cases())<c['max_disagreements']):
             for unit in review_ready(c['database'],c['repository'],c['target_ref'])['units']:
                 if unit['state']=='awaiting_review' and unit.get('purpose') != 'planning' and not any(x['source_task']==unit['task_id'] for x in s.cases()):
                     s.capture(unit['task_id']);break

@@ -1,5 +1,6 @@
 """Real disposable Git merges and loopback event fixtures; no live or paid sessions."""
 import json
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -63,6 +64,38 @@ class IntegrationTests(unittest.TestCase):
 
         with patch.dict(os.environ, {}, clear=True), patch('review.shutil.which', return_value='/fixture/codex'):
             return review.run(self.dispatcher, key, planned, runner=runner, escalate=escalate)
+
+    def test_automatic_archive_preserves_history_and_checks_exact_review_and_bytes(self):
+        task = 'record-1'
+        directory = 'integration/'+task
+        record = self.repo/directory
+        self.policy['wait_seconds'] = 0
+        self.dispatcher.submit(task,'worker','Retain this evidence record.',[directory+'/README.md',
+                               directory+'/artifact-sha256.json'],learning=self.policy)
+        record.mkdir(parents=True)
+        content = b'Frozen ordinary evidence.\n'
+        (record/'README.md').write_bytes(content)
+        (record/'artifact-sha256.json').write_text(json.dumps({'files':{'README.md':hashlib.sha256(content).hexdigest()}}))
+        self.git('add',directory)
+        self.git('commit','-m','Fixture evidence','-m','OpenCode-Task: '+task)
+        source = self.git('rev-parse','HEAD')
+        self.api.finish()
+        self.assertEqual(self.life.advance(task)['stage'],'ready')
+        branch = 'refs/heads/integration-main'
+        case = {'id':'fixture','source_task':task,'source_commit':source,'target_commit':self.target_base,
+                'input_hash':'fixture-input','result_commit':'fixture-review','stage':'complete',
+                'effective_assessment':'routine','result':{'assessment':'routine','issues':['frozen issue'],'escalation':[]}}
+        with self.assertRaisesRegex(DispatchError,'clean review'):
+            self.gate.archive(task,self.target,branch,case)
+        self.assertEqual(self.target_git('rev-parse','HEAD'),self.target_base)
+        case['result']['issues'] = []
+        archived = self.gate.archive(task,self.target,branch,case)
+        self.assertEqual(archived['stage'],'merged')
+        self.assertFalse(archived['qualification_approved'])
+        self.assertEqual(self.target_git('show','-s','--format=%P','HEAD').split(),[self.target_base,source])
+        self.assertEqual(self.git('rev-parse','HEAD'),source)
+        self.assertEqual((self.target/directory/'README.md').read_bytes(),content)
+        self.assertEqual(self.gate.archive(task,self.target,branch,case)['id'],archived['id'])
 
     def test_separate_task_learning_commits_merge_once_and_release_source(self):
         key = self.frozen(learning=True)

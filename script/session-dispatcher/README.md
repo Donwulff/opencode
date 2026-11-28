@@ -1029,3 +1029,31 @@ hold or acceptance. The same idle-thread/user-queue checks, cooldown, wake budge
 and deadline apply. Spent continuations stay in existing wake receipts across
 restarts. It never resends an OpenCode assignment or replays a historical command.
 After the bound, an unchanged unaccounted unit remains for explicit attention.
+## Managed checkout and evidence lifecycle
+
+For the approved managed registry, set `managed_worktrees` to the existing
+absolute dispatcher runs directory, `reuse_ref` to the integration branch, and
+`sync_integrated_workers: true`. Compatible registered sessions under the
+managed root can be reused across prior runs. `max_worktrees: null` and
+`max_tasks: null` remove lifetime budgets. Unscheduled work can create a
+checkout when the pool and the filesystem have room. Any configured
+`reserve_bytes` remains available for other work. `backlog` controls buffered
+admission and does not limit the number of tasks delivered.
+
+`archive_scopes` enables evidence-only integration for explicitly selected
+offline or ordinary native scopes through the existing shadow review. Task
+files must occupy a new `integration/TASK_ID/` directory and match their
+artifact manifest. The review must match the frozen delivery and return a
+routine assessment without issues, escalation or disagreement. Planning
+records use the exact two-file envelope and current proposal validation.
+Git preserves the original task and learning ancestry. The target retains its
+existing guidance and the archive receipt grants no qualification or prerequisite
+approval. Uncertain merge effects remain held. Continuous shadow mode accepts
+`max_cases: null` to use the configured admission window and capacity.
+
+For opt-in `retire_idle`, provide the host `podman_socket`. Cleanup uses
+integrated receipts, branch ancestry, ledger leases, cross-server activity,
+inputs and campaign refs, local files, host mounts and container bind sources.
+It removes a surplus checkout without force and records the branch and exact
+commit before and after the operation. It retains enough eligible spare
+checkouts for the configured pool and reclaims storage when resources are low.

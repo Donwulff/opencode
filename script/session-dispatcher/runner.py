@@ -218,6 +218,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
                     if (automatic
                             and (state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
+                                 or automatic.c.get('managed_worktrees') and state['autonomy'].get('state')!='outside_window'
                                  or state['autonomy'].get('shadow_pending'))
                             and result['phase'] in ('complete', 'blocked')):
                         # Reconciliation can publish a result after intake's snapshot.
@@ -226,7 +227,8 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                             LEFT JOIN autonomy_seen s ON s.policy=a.policy AND s.task_id=a.task_id
                             WHERE a.policy=? AND u.stage='ready' AND t.state='verified'
                             AND s.task_id IS NULL LIMIT 1''', (automatic.c['id'],)).fetchone()
-                        if ((automatic.c.get('reuse_only') and state['autonomy'].get('items', {}).get('pending', 0)) or fresh
+                        if (automatic.c.get('managed_worktrees') and state['autonomy'].get('state')!='outside_window'
+                                or (automatic.c.get('reuse_only') and state['autonomy'].get('items', {}).get('pending', 0)) or fresh
                                 or state['autonomy']['state'] == 'awaiting_proposals'
                                 or state['autonomy'].get('shadow_pending')):
                             result = {**result, 'batch_phase': result['phase'], 'phase': 'waiting',

@@ -5,11 +5,42 @@ from contextlib import closing
 import http.client
 import json
 import os
+import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
+import tempfile
 
 from dispatch import Client, DispatchError, now, require
+
+
+def host_mount_paths(podman_socket):
+    """Read both the host mount table and persistent bind sources for this engine."""
+    def unescape(value):
+        return re.sub(r'\\([0-7]{3})',lambda m:chr(int(m[1],8)),value)
+    paths, binds = set(), set()
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields = line.split()
+        paths.add(Path(unescape(fields[4])).resolve())
+    with tempfile.TemporaryDirectory(prefix='dispatcher-podman-') as runtime:
+        command = ['podman','--remote','--url','unix://'+podman_socket]
+        env = {**os.environ,'XDG_RUNTIME_DIR':runtime}
+        def read(*args):
+            return subprocess.run(command+list(args),env=env,capture_output=True,text=True,
+                                  timeout=15,check=True).stdout
+        ids = read('ps','-a','--no-trunc','-q').split()
+        require(all(re.fullmatch('[0-9a-f]{64}',value) for value in ids),'Invalid container inventory')
+        if ids:
+            rows = read('inspect','--format','{{json .Mounts}}',*ids).splitlines()
+            require(len(rows)==len(ids),'Incomplete container mount inventory')
+            for mounts in rows:
+                for mount in json.loads(mounts) or []:
+                    if mount['Type']=='bind':
+                        source = Path(mount['Source'])
+                        require(source.is_absolute(),'Invalid bind source')
+                        binds.add(source.resolve())
+    return paths, binds
 
 
 def connections(database, state_dir, extra=()):

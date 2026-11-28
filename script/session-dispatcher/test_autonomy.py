@@ -45,6 +45,22 @@ class AutonomyTests(unittest.TestCase):
                 'objective':'Implement the concrete missing regression fixture with retained offline proof.',
                 'references':['README.md'],'dependencies':dependencies or []}
 
+    def test_managed_reuse_discovers_historical_registry_without_a_fixed_list(self):
+        managed = self.root/'runs'
+        root = managed/'previous'/'worktrees'/'historic-worker'
+        root.parent.mkdir(parents=True)
+        self.git('worktree','add','-b','historic-worker',str(root))
+        self.api.session(root,'ses_historic')
+        self.approve('historic-worker','ses_historic',root)
+        self.c.update(workers=[],managed_worktrees=str(managed),reuse_ref='refs/heads/fixture',
+                      sync_integrated_workers=True,max_worktrees=None,max_tasks=None)
+        self.assertEqual([name for name,_ in self.auto.worker_registrations()],['historic-worker'])
+        self.assertEqual(self.auto.worker({'tasks':[],'ready_receipts':[]})[0],'historic-worker')
+        self.c['reserve_bytes'] = 1<<62
+        self.assertFalse(self.auto.checkout_fits())
+        self.c['protected_worktrees'] = [str(root)]
+        self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
+
     def finish(self, task, followups=None):
         row=self.dispatcher.task(task);reg=json.loads(row['registry']);tree=Path(reg['worktree'])
         record=tree/'integration'/task;record.mkdir(parents=True)

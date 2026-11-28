@@ -3,16 +3,64 @@
 import argparse
 import fcntl
 from contextlib import contextmanager
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 from dispatch import Dispatcher, DispatchError, digest, encoded, git, identity, now, require
 from lifecycle import Lifecycle
 import review
+
+
+def archive_record(repo, task_id, base, task_tip, final_tip, planning):
+    """Validate a new task-local evidence directory and its frozen bytes."""
+    require(re.fullmatch(r'[A-Za-z0-9_-]{1,80}',task_id), 'Invalid evidence task ID')
+    directory = 'integration/'+task_id
+    paths = git(repo,'diff','--no-renames','--name-only','-z',base,task_tip).decode().split('\0')[:-1]
+    require(paths and all(p.startswith(directory+'/') for p in paths), 'Delivery edits shared paths')
+    learning = git(repo,'diff','--no-renames','--name-only','-z',task_tip,final_tip).decode().split('\0')[:-1]
+    require(set(learning)<= {'AGENTS.md'}, 'Learning edits other paths')
+    files = {}
+    for record in git(repo,'ls-tree','-r','-z',task_tip,'--',directory).split(b'\0')[:-1]:
+        entry, path = record.split(b'\t',1)
+        mode, kind, oid = entry.split()
+        require(mode in (b'100644',b'100755') and kind==b'blob','Non-regular evidence file')
+        files[path.decode().removeprefix(directory+'/')] = oid.decode()
+    require(set(paths)=={directory+'/'+p for p in files} and 'README.md' in files,
+            'Evidence directory is incomplete or inherited')
+    if planning:
+        require(set(files)=={'README.md','followups.json'}, 'Unexpected planning outputs')
+        require(isinstance(json.loads(git(repo,'cat-file','blob',files['followups.json'])).get('tasks'),list),
+                'Invalid planning record')
+        return directory, files
+    require('artifact-sha256.json' in files,'Evidence has no byte manifest')
+    pins = json.loads(git(repo,'cat-file','blob',files['artifact-sha256.json']))
+    require(isinstance(pins,dict),'Invalid evidence manifest')
+    for key in ('files','record_files','artifacts','sha256'):
+        if key in pins:
+            pins = pins[key]
+            break
+    require(isinstance(pins,dict),'Invalid evidence manifest members')
+    seen = set()
+    for name,value in pins.items():
+        member = name.removeprefix(directory+'/')
+        pin = value.get('sha256') if isinstance(value,dict) else value
+        require(member in files and member not in seen and isinstance(pin,str) and re.fullmatch('[0-9a-f]{64}',pin),
+                'Invalid or duplicate evidence manifest member')
+        blob = git(repo,'cat-file','blob',files[member])
+        require(hashlib.sha256(blob).hexdigest()==pin, 'Evidence manifest hash mismatch for '+member)
+        if isinstance(value,dict) and 'bytes' in value:
+            require(type(value['bytes']) is int and len(blob)==value['bytes'],'Evidence manifest byte count mismatch')
+        seen.add(member)
+    require(seen==set(files)-{'artifact-sha256.json'}, 'Evidence manifest does not cover every retained file')
+    return directory, files
 
 
 class Integration:
@@ -247,6 +295,74 @@ class Integration:
         except (DispatchError,OSError,subprocess.TimeoutExpired) as error:
             return self.public(self.save(item['id'],'uncertain',receipt={'issue':str(error),'automatic_retry':False}))
 
+    def archive(self, task_id, target_root, target_ref, case=None, *, planning=False):
+        """Archive an approved evidence record. Never accept a release prerequisite."""
+        with self.lock():
+            task = self.d.task(task_id)
+            unit = self.life.result(task_id)
+            target = identity(target_root)
+            source = identity(task['worktree'])
+            require(target['branch']==target_ref and not target['status'] and target['common']==source['common']
+                    and target['worktree']!=source['worktree'], 'Archive target is not the clean pinned branch')
+            self.target_available(target, task)
+            for local in (source,target):
+                require(not any((Path(local['git_dir']) / name).exists() for name in
+                        ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')),
+                        'An unfinished Git operation requires reconciliation')
+            proof = unit['task']['verification']
+            tip = unit['learning']['detail']['final_commit']
+            require(source['head']==tip,'Archive source moved')
+            iid = 'archive_'+digest([task_id,tip,target_ref])[:32]
+            previous = self.d.db.execute('SELECT stage FROM integration WHERE id=?',(iid,)).fetchone()
+            if previous:
+                return self.public(self.item(iid))  # Including any interrupted external effect.
+            require(not self.d.db.execute("SELECT 1 FROM integration WHERE target=? AND stage IN ('approved','merging','uncertain')",
+                    (target['worktree'],)).fetchone(), 'Target has a pending merge or uncertain effect')
+            require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',proof['base'],target['head']],
+                    capture_output=True).returncode==0,'Archive target lacks the frozen base')
+            if subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',tip,target['head']],
+                              capture_output=True).returncode==0:
+                return {'stage':'already_integrated'}
+            review_pin = None
+            if not planning:
+                require(case and case['stage']=='complete' and case['source_task']==task_id
+                        and case['source_commit']==tip and case.get('effective_assessment')=='routine'
+                        and case['result']=={'assessment':'routine','issues':[],'escalation':[]}
+                        and not case.get('disagreement'), 'An independent clean review of this receipt is required')
+                review_pin = {key:case[key] for key in ('id','input_hash','result_commit','target_commit')}
+                require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',case['target_commit'],target['head']],
+                        capture_output=True).returncode==0,'Review target is not in current target history')
+            directory, files = archive_record(target_root,task_id,proof['base'],proof['commit'],tip,planning)
+            require(not os.path.lexists(Path(target_root)/directory)
+                    and not git(target_root,'ls-tree',target['head'],'--',directory), 'Evidence path already exists')
+            snapshot = {'source':tip,'target':target['head'],'directory':directory,
+                        'files':files,'review':review_pin,'purpose':'evidence_archive'}
+            self.d.db.execute("INSERT INTO integration VALUES (?,?,?,?,?,?,'merging',?,NULL,NULL,?,?)",
+                    (iid,task_id,encoded({'kind':'evidence_archive'}),task['worktree'],task['branch_key'],
+                     target['worktree'],encoded(snapshot),now(),now()))
+            try:
+                with tempfile.TemporaryDirectory(prefix='dispatcher-archive-') as scratch:
+                    def index(*args):
+                        result=subprocess.run(['git','-C',target_root,*args],capture_output=True,
+                                              env={**os.environ,'GIT_INDEX_FILE':str(Path(scratch)/'index')},timeout=120)
+                        require(result.returncode==0,'Evidence archive index operation failed')
+                        return result.stdout.decode().strip()
+                    index('read-tree',target['head'])
+                    index('read-tree','--prefix='+directory+'/',proof['commit']+':'+directory)
+                    tree=index('write-tree')
+                commit=git(target_root,'commit-tree',tree,'-p',target['head'],'-p',tip,'-m',
+                           'Archive verified delivery '+task_id+'\n\nOpenCode-Integration: '+iid).decode().strip()
+                require(identity(target_root)==target and not os.path.lexists(Path(target_root)/directory),
+                        'Archive target changed before integration')
+                completed=subprocess.run(['git','-C',target_root,'merge','--ff-only',commit],capture_output=True,timeout=120)
+                require(completed.returncode==0 and identity(target_root)=={**target,'head':commit},
+                        'Archive fast-forward did not finish at the verified merge commit')
+                return self.public(self.save(iid,'merged',receipt={'commit':commit,'source_tip':tip,
+                    'target_before':target['head'],'tree':tree,'task_id':task_id,'verified_at':now(),
+                    'review':review_pin,'qualification_approved':False}))
+            except (DispatchError,OSError,subprocess.TimeoutExpired) as error:
+                return self.public(self.save(iid,'uncertain',receipt={'issue':str(error),'automatic_retry':False}))
+
     def defer(self, integration_id, reason):
         require(reason.strip(),'Record a reason for deferring this unit')
         with self.lock():
@@ -258,6 +374,11 @@ class Integration:
             return self.public(self.save(integration_id,'deferred',receipt={'reason':reason}))
 
     def public(self, item):
+        if item['request'].get('kind')=='evidence_archive':
+            snapshot = item['snapshot']
+            return {'id':item['id'],'task_id':item['task_id'],'stage':item['stage'],'target':item['target'],
+                    'source_tip':snapshot['source'],'review':snapshot['review'],'receipt':item['receipt'],
+                    'qualification_approved':False}
         planned=item['snapshot']['review'] if item['snapshot'] else None
         latest = None
         if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='review'").fetchone():
