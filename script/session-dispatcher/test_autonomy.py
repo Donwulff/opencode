@@ -400,6 +400,23 @@ class AutonomyTests(unittest.TestCase):
         self.finish(task,[]);self.auto.tick();self.auto.tick()
         self.assertEqual(self.dispatcher.db.execute("SELECT count(*) FROM autonomy_item WHERE source='planner'").fetchone()[0],1)
 
+    def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
+        self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
+                              'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},
+                      operator_seed_scopes=['defensive-known-corrections'], native_scopes=['native-ordinary'])
+        self.auto.tick()
+        row = self.dispatcher.db.execute("SELECT payload,state FROM autonomy_item WHERE source='planner'").fetchone()
+        self.assertEqual((json.loads(row['payload'])['scope'], row['state']), ('tests','queued'))
+
+    def test_seed_only_policy_keeps_operator_work_available(self):
+        self.c['operator_seed_scopes'] = ['tests']
+        self.assertEqual(self.auto.tick()['state'], 'planning_requires_operator_seed')
+        self.assertIsNone(self.dispatcher.db.execute("SELECT 1 FROM autonomy_item WHERE source='planner'").fetchone())
+        self.auto.add(self.item(), 'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        self.assertEqual(self.dispatcher.db.execute("SELECT state FROM queued").fetchone()[0], 'active')
+
     def test_followup_can_pin_a_new_artifact_in_its_verified_parent(self):
         self.auto.add(self.item(),'operator-policy');self.auto.tick();self.batch.tick(self.at)
         task=self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]

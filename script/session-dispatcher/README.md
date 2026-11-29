@@ -373,7 +373,9 @@ escalation when a routine report lists material issues or escalation flags.
 `native_operator_seeds_only: true` requires an explicit operator seed for every
 native recipe in that policy. `excluded_work` records exact out-of-scope work keys
 and their reasons. `operator_seed_scopes` limits named scopes to explicit
-operator seeds. Other acceptable proposals continue through intake.
+operator seeds. The automatic planner uses a scope outside that list, preferring
+general offline scopes. When every scope requires a seed, the observer reports
+that intake condition and continues processing existing work.
 
 ```sh
 python3 runner.py --db "$DISPATCH_STATE/ledger.sqlite3" start \

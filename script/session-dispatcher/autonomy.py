@@ -704,6 +704,12 @@ class Autonomy:
         if not rows and self.d.db.execute("SELECT 1 FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id WHERE a.policy=? AND a.source='planner' AND q.state IN ('pending','active','continuing')",(self.c['id'],)).fetchone():
             return {'state':'awaiting_proposals'}
         if not rows:
+            seed_only = set(self.c.get('operator_seed_scopes', []))
+            planning_scopes = [scope for scope in self.c['scopes'] if scope not in seed_only]
+            if not planning_scopes:
+                return {'state':'planning_requires_operator_seed'}
+            native_scopes = set(self.c.get('native_scopes', []))
+            planning_scope = min(planning_scopes, key=lambda scope: scope in native_scopes)
             # A new delivery completion can trigger another bounded proposal pass;
             # clock ticks, planning completions and unchanged blocks cannot.
             progress = sorted((r['task_id'], r['final_commit']) for r in snapshot['ready_receipts']
@@ -715,7 +721,7 @@ class Autonomy:
                 progress = [progress, inputs, self.c['scopes']]
             key = 'propose-' + digest(progress)[:20]
             if not self.d.db.execute('SELECT 1 FROM autonomy_item WHERE policy=? AND key=?', (self.c['id'],key)).fetchone():
-                self.add({'key':key,'scope':next(iter(self.c['scopes'])),'kind':'offline',
+                self.add({'key':key,'scope':planning_scope,'kind':'offline',
                           'objective':'PLANNING ONLY: inspect the pinned roadmap and completed task records. Propose independent implementation, portable-regression or release-engineering follow-ups within the authorized scopes. Read existing evidence first; do not reopen closed gates, repeat reports, launch discovery or create work merely to fill capacity. Return an empty tasks list and precise reason if no useful unblocked work remains.',
                           'references':list(PLANNING_REFERENCES),'dependencies':[]}, 'planner')
                 rows=self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND key=?", (self.c['id'],key)).fetchall()
