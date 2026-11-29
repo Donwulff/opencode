@@ -47,6 +47,15 @@ def assessment(v):
     return v
 
 
+def evidence_blob(repo, commit, path):
+    spec = commit + ':' + path
+    result = subprocess.run(['git', '-C', repo, 'cat-file', 'blob', spec], capture_output=True)
+    if result.returncode == 0:
+        return result.stdout, False
+    kind = subprocess.run(['git', '-C', repo, 'cat-file', '-t', spec], capture_output=True)
+    return None, kind.stdout == b'tree\n'
+
+
 class ShadowBusy(QueueBusy):
     """Shadow lock unavailable; its protected operation has not started."""
     pass
@@ -132,20 +141,23 @@ class Shadow:
             require(len(exported) < 256, 'Narrow the shadow reference closure')
             origin = receipt['final_commit'] if path in paths else references.get(path, receipt['final_commit'])
             require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', origin), 'Invalid frozen input origin')
-            result = subprocess.run(['git','-C',repo,'show',origin+':'+path], capture_output=True)
-            if result.returncode and path not in paths and path not in references:
+            blob, directory_link = evidence_blob(repo, origin, path)
+            if blob is None and not directory_link and path not in paths and path not in references:
                 # Dependency records can be integrated after the task base without
                 # being copied into the author's reserved worktree. Freeze the
                 # pre-decision target copy and identify its different provenance.
                 origin = target
-                result = subprocess.run(['git','-C',repo,'show',origin+':'+path],capture_output=True)
-            if result.returncode:
+                blob, directory_link = evidence_blob(repo, origin, path)
+            if directory_link:
+                # Git's tree listing is not file evidence and can collide with a child blob.
+                continue
+            if blob is None:
                 missing.append(path); continue
             exported.add(path)
             origins[path] = origin
-            put('evidence/'+path,result.stdout)
+            put('evidence/'+path,blob)
             if path.endswith('.md') and depth < 1:
-                for link in re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)', result.stdout.decode(errors='replace')):
+                for link in re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)', blob.decode(errors='replace')):
                     if ':' in link or link.startswith('/'): continue
                     parts = list(PurePosixPath(path).parent.parts)
                     for part in PurePosixPath(link).parts:
@@ -154,7 +166,7 @@ class Shadow:
                         elif part != '.': parts.append(part)
                     pending.append(('/'.join(parts),depth+1))
             if path.endswith('.tar.gz'):
-                with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+                with tarfile.open(fileobj=io.BytesIO(blob)) as archive:
                     for m in archive:
                         if m.isfile():
                             require(m.size <= 8*1024*1024, 'Oversized archive member')
