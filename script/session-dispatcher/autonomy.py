@@ -155,6 +155,11 @@ class Autonomy:
                     'runtime execution, builds, containers, network, package or production changes. '
                     'If this exact gap is already closed, record the proof and finish without repeating the work. '
                     'Approved input anchors: '+', '.join(sorted(anchors)))}
+        old = self.d.db.execute('SELECT payload FROM autonomy_item WHERE policy=? AND key=?',
+                                (self.c['id'],value['key'])).fetchone()
+        if old:
+            require(old[0] == encoded(value), 'Work key already names a different proposal')
+            return False  # The recorded assignment already pins its references.
         if value['kind'] in self.c.get('native_profiles', {}):
             require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
                     'Native execution requires a pinned operator seed')
@@ -196,11 +201,6 @@ class Autonomy:
         for dep in value['dependencies']:
             require(self.d.db.execute('SELECT 1 FROM queued WHERE task_id=?', (dep['task'],)).fetchone(),
                     'Prerequisite must already exist; no guessed task IDs')
-        old = self.d.db.execute('SELECT payload FROM autonomy_item WHERE policy=? AND key=?',
-                                (self.c['id'], value['key'])).fetchone()
-        if old:
-            require(old[0] == encoded(value), 'Work key already names a different proposal')
-            return False
         require(not self.task_budget_reached(), 'Autonomy task budget reached')
         self.d.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,\'pending\',NULL,?,?,?)',
                           (self.c['id'], value['key'], encoded(value), source, encoded({'reference_origins':origins}), now()))
@@ -305,6 +305,7 @@ class Autonomy:
     def worker(self, snapshot):
         self.worker_sync = None
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
+        busy.update(self.prepared_worktrees())
         roots = {t['task_id']:t['worktree'] for t in snapshot['tasks']}
         reuse = self.c.get('reuse_only') or self.c.get('managed_worktrees')
         reusable_base = git(self.c['repository'], 'rev-parse', self.c['reuse_ref'] + '^{commit}').decode().strip() if reuse else self.c['base']
@@ -382,6 +383,10 @@ class Autonomy:
         return git(self.c['repository'], 'for-each-ref', '--format=%(objectname)',
                    'refs/review-campaigns').decode().splitlines()
 
+    def prepared_worktrees(self):
+        return {row[0] for row in self.d.db.execute("SELECT json_extract(detail,'$.enqueue_worktree') "
+                                                  "FROM autonomy_item WHERE state='enqueue_wait'")}
+
     def checkout_input(self, root, target, campaigns=None):
         repo = self.c['repository']
         if campaigns is None:
@@ -390,7 +395,7 @@ class Autonomy:
             return True
         consumers = self.d.db.execute("SELECT spec FROM queued WHERE state IN ('pending','active','blocked','continuing') "
                                       "AND instr(spec,?)", (root,)).fetchall()
-        intake = self.d.db.execute("SELECT payload FROM autonomy_item WHERE state='pending' AND instr(payload,?)",
+        intake = self.d.db.execute("SELECT payload FROM autonomy_item WHERE state IN ('pending','enqueue_wait') AND instr(payload,?)",
                                    (root,)).fetchall()
         return (any(assignment_uses(root, json.loads(row[0])) for row in consumers)
                 or any(assignment_uses(root, {'text': row[0]}) for row in intake))
@@ -400,6 +405,7 @@ class Autonomy:
         repo = self.c['repository']
         managed = Path(self.c['managed_worktrees'])
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
+        busy.update(self.prepared_worktrees())
         target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
         ancestors = set(git(repo,'rev-list',target).decode().splitlines())
         accounted = {t['task_id'] for t in snapshot['tasks'] if t.get('task_state')=='accounted'
@@ -450,7 +456,8 @@ class Autonomy:
         if refs[0] != target:
             return
         with self.batch.lock():
-            if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
+            if root in self.prepared_worktrees() or any(t['worktree']==root and t['worktree_reserved']
+                                                       for t in report(self.d.path)['tasks']):
                 return
             if self.checkout_input(root, target, refs[1:]):
                 return
@@ -530,15 +537,16 @@ class Autonomy:
         context['known_work'] = [dict(r) for r in self.d.db.execute('SELECT key,state,task_id FROM autonomy_item WHERE policy=?', (self.c['id'],))]
         row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',(self.c['id'],item['key'])).fetchone()
         context['reference_origins'] = json.loads(row[0]).get('reference_origins',{}) if row else {}
+        snapshot = report(self.d.path)
         if source not in ('planner','operator-policy'):
-            context['parent_delivery'] = next((r for r in report(self.d.path)['ready_receipts'] if r['task_id']==source), None)
+            context['parent_delivery'] = next((r for r in snapshot['ready_receipts'] if r['task_id']==source), None)
         boundary = self.c.get('native_profiles', {}).get(item['kind'], 'OFFLINE ONLY: no container/socket/network/native execution or package/source/environment changes. fixture permits host-only tests after confirming all external/native effects are mocked.')
-        context['current_assignments'] = [{k:t.get(k) for k in ('task_id','queue_state','dependencies')} for t in report(self.d.path)['tasks'] if t['queue_state'] in ('active','pending','blocked','continuing')]
+        context['current_assignments'] = [{k:t.get(k) for k in ('task_id','queue_state','dependencies')} for t in snapshot['tasks'] if t['queue_state'] in ('active','pending','blocked','continuing')]
         context['proposal_feedback'] = [{'task':r['task_id'],**json.loads(r['detail'])} for r in self.d.db.execute(
             'SELECT task_id,detail FROM autonomy_seen WHERE policy=? ORDER BY rowid DESC LIMIT 20',(self.c['id'],))]
         own = {r[0] for r in self.d.db.execute('SELECT task_id FROM autonomy_item WHERE policy=?',(self.c['id'],))}
         context['completed_deliveries'] = [{'task':r['task_id'],'commit':r['final_commit'],
-            'record':'integration/'+r['task_id']+'/'} for r in report(self.d.path)['ready_receipts']
+            'record':'integration/'+r['task_id']+'/'} for r in snapshot['ready_receipts']
             if r['task_id'] in own][-32:]
         context['available_followup_recipes'] = ['offline','fixture',*self.c.get('native_profiles',{})]
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
@@ -707,7 +715,8 @@ class Autonomy:
                     and all(edge['state']=='satisfied' for edge in self.batch.dependencies.states(t['task_id']))]
         pending = pending_deliveries()
         if len(pending) >= self.c['backlog']: return {'state':'backlog_ready'}
-        rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state='pending' ORDER BY rowid", (self.c['id'],)).fetchall()
+        rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state IN ('pending','enqueue_wait') "
+                                 "ORDER BY state='enqueue_wait' DESC,rowid", (self.c['id'],)).fetchall()
         if not rows and self.task_budget_reached():
             return {'state':'task_budget_reached'}
         if not rows and self.d.db.execute("SELECT 1 FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id WHERE a.policy=? AND a.source='planner' AND q.state IN ('pending','active','continuing')",(self.c['id'],)).fetchone():
@@ -738,33 +747,54 @@ class Autonomy:
             task='auto-'+digest([self.c['id'],row['key']])[:24]
             detail={}
             try:
-                worker=self.worker(snapshot)
-                if worker:
-                    name,reg=worker
-                    self.save(row['key'],'approving',{'registry':name, **({'worker_sync':self.worker_sync} if self.worker_sync else {})},task)
-                    self.d.approve(name,reg['session_id'],reg['worktree'],reg['connection'])
-                    reg=json.loads(self.d.db.execute('SELECT snapshot FROM registry WHERE name=?',(name,)).fetchone()[0])
+                if row['state']=='enqueue_wait':
+                    detail=json.loads(row['detail'])
+                    name=detail['enqueue_registry']
+                    saved=self.d.db.execute('SELECT snapshot FROM registry WHERE name=?',(name,)).fetchone()
+                    require(saved and digest(json.loads(saved[0]))==detail['enqueue_registration_hash']
+                            and row['task_id']==task,'Prepared queue registration changed')
+                    reg=json.loads(saved[0])
+                    client=self.d.client_factory(reg['connection'])
+                    local=self.d.check_binding(reg,client)
+                    self.d.check_lease(local)
+                    require(local['head']==reg['head'] and not local['status'] and self.activity(reg['worktree'])
+                            and client.idle(reg['session_id']),'Prepared queue worker advanced')
+                    client.viewed_suffix(reg['session_id'],reg['cursor'],allow_usage=True)
                 else:
-                    if self.c.get('reuse_only'):
-                        self.save(row['key'], 'pending', {'wait':'approved_worktree_unavailable'})
-                        break  # Preserve intake; integration/sync can make an existing worker eligible.
-                    if self.c.get('managed_worktrees') and (
-                            self.batch.availability(pool['name'], at) or
-                            len(pending) >= pool['capacity']-pool['external'] or not self.checkout_fits()):
-                        self.save(row['key'], 'pending', {'wait':'checkout_resource_or_admission'})
-                        break
-                    name,reg,detail=self.new_worker(row['key'],task)
+                    worker=self.worker(snapshot)
+                    if worker:
+                        name,reg=worker
+                        self.save(row['key'],'approving',{'registry':name, **({'worker_sync':self.worker_sync} if self.worker_sync else {})},task)
+                        self.d.approve(name,reg['session_id'],reg['worktree'],reg['connection'])
+                        reg=json.loads(self.d.db.execute('SELECT snapshot FROM registry WHERE name=?',(name,)).fetchone()[0])
+                    else:
+                        if self.c.get('reuse_only'):
+                            self.save(row['key'], 'pending', {'wait':'approved_worktree_unavailable'})
+                            break  # Preserve intake; integration/sync can make an existing worker eligible.
+                        if self.c.get('managed_worktrees') and (
+                                self.batch.availability(pool['name'], at) or
+                                len(pending) >= pool['capacity']-pool['external'] or not self.checkout_fits()):
+                            self.save(row['key'], 'pending', {'wait':'checkout_resource_or_admission'})
+                            break
+                        name,reg,detail=self.new_worker(row['key'],task)
                 item=json.loads(row['payload'])
                 learning={**self.c['learning'],'model':self.c['model']}
                 directory = 'integration/'+task+'/'
                 paths = ([directory+'README.md', directory+'followups.json']
                          if row['source']=='planner' else [directory])
+                detail.update(enqueue_registry=name,enqueue_registration_hash=digest(reg),enqueue_worktree=reg['worktree'])
                 self.save(row['key'],'enqueueing',detail,task)
-                self.batch.enqueue(task,name,self.prompt(item,task,row['source']),paths,learning,item['dependencies'],
-                                   purpose='planning' if row['source']=='planner' else 'delivery')
-                self.save(row['key'],'queued',detail,task)
+                try:
+                    self.batch.enqueue(task,name,self.prompt(item,task,row['source']),paths,learning,item['dependencies'],
+                                       purpose='planning' if row['source']=='planner' else 'delivery')
+                except QueueBusy:
+                    self.save(row['key'],'enqueue_wait',{'wait':'ledger_writer_busy'},task)
+                    raise
+                self.save(row['key'],'queued',{**detail,'wait':None},task)
                 snapshot=report(self.d.path)
                 pending = pending_deliveries()
+            except QueueBusy:
+                raise
             except (DispatchError,OSError,ValueError,KeyError,TypeError,subprocess.CalledProcessError) as error:
                 current = self.d.db.execute('SELECT state FROM autonomy_item WHERE policy=? AND key=?',
                                             (self.c['id'], row['key'])).fetchone()[0]

@@ -356,6 +356,8 @@ If needed, bounded new linked worktrees and V2 sessions are created, with durabl
 pre-effect intent; failed/uncertain creation is held and never replayed. No container
 is created by the refill code. `max_worktrees` bounds retained unreviewed branches;
 reaching it is review backpressure, not permission to overwrite a completed unit.
+If queue lock contention arrives after approval, the observer retains the prepared
+worktree and rechecks its exact registration before retrying only the queue write.
 
 Optional `shadow_policy` and `shadow_seeds` maintain an advisory review backlog on
 the same capacity. Set `shadow_scopes` to capture only deliveries from this policy

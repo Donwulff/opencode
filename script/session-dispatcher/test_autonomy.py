@@ -449,6 +449,31 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(len(self.api.creates),1)
         self.assertEqual(self.dispatcher.db.execute("SELECT state FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0],'held')
 
+    def test_busy_queue_write_resumes_the_already_prepared_worker(self):
+        from batch import QueueBusy
+        self.c['workers']=[]
+        self.auto.add(self.item(),'operator-policy')
+        with patch.object(self.auto.batch,'enqueue',side_effect=QueueBusy('Ledger busy')):
+            with self.assertRaises(QueueBusy):
+                self.auto.tick()
+        waiting = self.dispatcher.db.execute("SELECT state,task_id,detail FROM autonomy_item WHERE key='fix-test-one'").fetchone()
+        self.assertEqual(waiting['state'],'enqueue_wait')
+        self.assertEqual(self.auto.prepared_worktrees(),{json.loads(waiting['detail'])['new_worktree']})
+        self.assertIsNone(self.dispatcher.db.execute('SELECT 1 FROM queued').fetchone())
+        self.assertEqual(len(self.api.creates),1)
+        Autonomy(self.dispatcher,self.c,activity=lambda root:True).tick()
+        self.assertEqual(self.dispatcher.db.execute('SELECT task_id,state FROM queued').fetchone()[:],
+                         (waiting['task_id'],'pending'))
+        self.assertEqual(len(self.api.creates),1)
+
+    def test_recorded_seed_does_not_repeat_reference_lookup(self):
+        seed=self.item()
+        self.assertTrue(self.auto.add(seed,'operator-policy'))
+        with patch('autonomy.git',side_effect=AssertionError('Existing seed already has reference pins')):
+            self.assertFalse(self.auto.add(seed,'operator-policy'))
+            with self.assertRaisesRegex(DispatchError,'different proposal'):
+                self.auto.add({**seed,'objective':seed['objective']+' Changed objective.'},'operator-policy')
+
     def test_protected_or_active_existing_tree_is_not_written(self):
         self.c['protected_worktrees']=[str(self.repo)]
         before=self.git('rev-parse','HEAD')
