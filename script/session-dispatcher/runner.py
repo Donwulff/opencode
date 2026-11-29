@@ -227,8 +227,9 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     if automatic:
                         state['autonomy'] = automatic.tick()
                     result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
+                    next_poll = min(deadline, time.monotonic() + config['interval'])
                     if automatic and automatic.c.get('retire_idle'):
-                        automatic.maintain(state['autonomy'])
+                        automatic.maintain(state['autonomy'], next_poll)
                     if (automatic
                             and (state['autonomy'].get('state') in ('observing', 'awaiting_proposals')
                                  or automatic.c.get('managed_worktrees') and state['autonomy'].get('state')!='outside_window'
@@ -282,7 +283,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     code = 0 if result['phase'] == 'complete' else 1 if result['phase'] == 'blocked' else 2
                     reason = 'batch_' + result['phase']
                     break
-                stopped.wait(min(config['interval'], max(0, deadline - time.monotonic())))
+                stopped.wait(max(0, next_poll - time.monotonic()))
             state.update(status='exited', heartbeat_at=now(), exited_at=now(), exit_code=code, exit_reason=reason)
             save()
             return code

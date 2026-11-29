@@ -1083,8 +1083,9 @@ bytes already retained in integrated Git history.
 
 Cleanup discards recognized CPython caches with tracked source or bytecode
 matching the installed interpreter. It leaves unidentified local files for
-review and removes a clean checkout without force. It
-and records its retained branch, exact commit and discarded cache paths. It
-takes current unassigned demand into account without a fixed spare target.
+review. The observer clears eligible checkouts between queue polls. It removes
+them without force and records their retained branches, exact commits and
+discarded cache paths. It takes current unassigned demand into account without
+a fixed spare target.
 Admission reuses a compatible checkout first and can create one for the task
 when measured disk resources and inference capacity permit.

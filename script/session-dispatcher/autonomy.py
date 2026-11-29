@@ -435,22 +435,19 @@ class Autonomy:
                 out.write(encoded(value)+'\n')
                 out.flush()
                 os.fsync(out.fileno())
-        mounts = host_mount_paths(self.c['podman_socket'])
         # Rotate past deferred candidates on subsequent checks.
         selected = list(reversed(eligible))
         reg = selected[self.retire_cursor % len(selected)]
         self.retire_cursor += 1
         root = reg['worktree']
         path = Path(root)
-        if root in unresolved or checkout_mounted(path,mounts):
+        if unresolved.get(root) == 'retiring':
             return
         def reference_heads():
             return [git(repo,'rev-parse',self.c['reuse_ref']).decode().strip(), *self.campaign_tips()]
 
         refs = reference_heads()
         if refs[0] != target:
-            return
-        if self.checkout_input(root, target, refs[1:]):
             return
         with self.batch.lock():
             if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
@@ -556,18 +553,17 @@ class Autonomy:
                 result['archives'] = self.archives
             return result
 
-    def maintain(self, result):
+    def maintain(self, result, deadline):
         if self.c.get('retire_idle'):
             try:
-                # Keep cleanup responsive to admissions even with a large old fleet.
-                deadline = time.monotonic() + 4
-                while True:
+                # Spend the time before the next admission poll on cleanup.
+                while time.monotonic() < deadline:
                     cursor = self.retire_cursor
                     snapshot = report(self.d.path)
                     retired = self.retire_surplus(snapshot)
                     if retired:
                         result.setdefault('retirements', []).append(retired)
-                    if self.retire_cursor == cursor or time.monotonic() >= deadline:
+                    if self.retire_cursor == cursor:
                         break
             except (DispatchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
                 result['cleanup_wait'] = type(error).__name__ + ': ' + str(error)[:200]
