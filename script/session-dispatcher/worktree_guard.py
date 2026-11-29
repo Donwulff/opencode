@@ -1,18 +1,152 @@
 #!/usr/bin/env python3
-"""Read-only cross-server active-session preflight; never update Git or sessions."""
+"""Read-only session, dependency and local file checks for worktree operations."""
 import argparse
 from contextlib import closing
+import hashlib
 import http.client
 import json
-import os
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import tempfile
 
-from dispatch import Client, DispatchError, now, require
+from dispatch import Client, DispatchError, git, now, require
+
+
+def mentions_checkout(value, root):
+    """Match the checkout or a descendant, independently of similar sibling names."""
+    return re.search(re.escape(root) + r'(?=$|[/\s\x22\x27\x60,:;)}\]<>])', value) is not None
+
+
+def assignment_uses(root, spec):
+    text = spec.get('text', '')
+    prompt, marker, data = text.rpartition('\nOperator-policy-bound task data:\n')
+    if marker:
+        try:
+            fields = json.loads(data)
+            if isinstance(fields, dict):
+                for field in ('known_work', 'current_assignments', 'proposal_feedback',
+                              'parent_delivery', 'completed_deliveries'):
+                    fields.pop(field, None)
+                text = prompt + '\n' + json.dumps(fields)
+        except ValueError:
+            pass  # Unknown envelopes still carry their original input references.
+    return mentions_checkout(text, root)
+
+
+def campaign_uses(repo, tips, root):
+    for tip in tips:
+        state = json.loads(git(repo, 'show', tip + ':state.json'))
+        if any(lane.get('state') in ('active','blocked','claimed') and lane.get('worktree') == root
+               for lane in state['lanes'].values()):
+            return True
+    return False
+
+
+def tracked_checkout_input(repo, tip, root):
+    """Check live repository commands and typed artifact paths, not narrative records."""
+    paths = ('*.py','*.sh','*.pl','*.rb','*.js','*.ts','*.service','Makefile','*.mk',
+             '*.json','*.yaml','*.yml','*.toml','*.ini')
+    found = subprocess.run(['git','-C',str(repo),'grep','-I','-F','-l','-z','-e',root,tip,'--',*paths],
+                           capture_output=True,check=False)
+    require(found.returncode in (0,1), 'Could not check tracked checkout inputs')
+
+    def uses_pin(data):
+        if isinstance(data, list):
+            return any(uses_pin(item) for item in data)
+        if not isinstance(data, dict):
+            return False
+        if any(key in data for key in ('sha256','archive_sha256','artifact_sha256','bytes')):
+            for key in ('path','retrieval_path','host_path','archive','artifact','input_path','source_path'):
+                value = data.get(key)
+                if isinstance(value, str) and (value == root or value.startswith(root + '/')):
+                    commit, checksum = data.get('commit'), data.get('sha256')
+                    if (value != root and isinstance(commit, str) and checksum
+                            and re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', commit)):
+                        try:
+                            git(repo, 'merge-base', '--is-ancestor', commit, tip)
+                            blob = git(repo, 'show', commit + ':' + value.removeprefix(root + '/'))
+                        except DispatchError:
+                            pass
+                        else:
+                            if hashlib.sha256(blob).hexdigest() == checksum and len(blob) == data.get('bytes'):
+                                continue
+                    return True
+        return any(uses_pin(value) for value in data.values())
+
+    for ref in found.stdout.decode().split('\0')[:-1]:
+        name = ref.split(':',1)[1]
+        path = Path(name)
+        body = git(repo, 'show', ref).decode(errors='replace')
+        if path.suffix == '.json' and name.startswith('integration/'):
+            if uses_pin(json.loads(body)):
+                return name
+        elif set(path.parts) & {'evidence','retained','records','logs','raw'}:
+            continue
+        elif mentions_checkout(body,root):
+            return name
+    return None
+
+
+def generated_caches(root):
+    """Return removable CPython caches and the remaining ignored paths."""
+    root = Path(root)
+    ignored = git(root,'ls-files','--others','--ignored','--exclude-standard','-z').decode().split('\0')[:-1]
+    if not ignored:
+        return {}, []
+    tracked = set(git(root,'ls-files','-z').decode().split('\0')[:-1])
+    caches, review = {}, []
+
+    def fingerprint(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    for relative in ignored:
+        path = root/relative
+        family = re.fullmatch(r'(.+)\.cpython-[0-9]+(?:\.opt-[0-9]+)?\.pyc',path.name)
+        if family and path.parent.name == '__pycache__':
+            source = (path.parent.parent/(family.group(1)+'.py')).relative_to(root)
+            info = path.lstat()
+            if (source.as_posix() in tracked and (root/source).is_file() and (root/source).resolve()==root/source
+                    and stat.S_ISREG(info.st_mode) and path.resolve()==path and info.st_nlink==1):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd,'rb') as cache:
+                    header = cache.read(16)
+                    if fingerprint(os.fstat(cache.fileno())) != fingerprint(info):
+                        review.append(relative)
+                        continue
+                if len(header)==16 and header[2:4]==b'\r\n' and int.from_bytes(header[4:8],'little') in (0,1,3):
+                    caches[relative] = fingerprint(info)
+                    continue
+        review.append(relative)
+    return caches, review
+
+
+def process_uses_checkout(root):
+    """Detect accessible same-user processes using the checkout or its files."""
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            links = [process/name for name in ('cwd','root','exe')]
+            try:
+                links.extend((process/'fd').iterdir())
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                pass
+            for link in links:
+                try:
+                    use = os.readlink(link).removesuffix(' (deleted)')
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                if use==root or use.startswith(root+'/'):
+                    return True
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    return False
 
 
 def host_mount_paths(podman_socket):
@@ -41,6 +175,12 @@ def host_mount_paths(podman_socket):
                         require(source.is_absolute(),'Invalid bind source')
                         binds.add(source.resolve())
     return paths, binds
+
+
+def checkout_mounted(path, mount_tables):
+    mounts, binds = mount_tables
+    return (any(mount.is_relative_to(path) for mount in mounts | binds)
+            or any(path.is_relative_to(source) for source in binds))
 
 
 def connections(database, state_dir, extra=()):

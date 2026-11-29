@@ -1073,9 +1073,17 @@ ledger for individual historical receipts.
 
 For opt-in `retire_idle`, provide the host `podman_socket`. Cleanup uses
 integrated receipts, branch ancestry, ledger leases, cross-server activity,
-inputs and campaign refs, local files, host mounts and container bind sources.
-It removes a surplus checkout without force and records the branch and exact
-commit before and after the operation. It retains enough eligible spare checkouts for the configured pool and reclaims
-storage when resources are low. `retirement_provenance` can name exact Git blob
-IDs for reviewed historical inventories whose checkout paths document provenance.
-A changed inventory or another path reference retains the checkout for review.
+local process use, live inputs, active campaign lanes, host mounts and container
+bind sources. Historical inventory paths and assignment summaries do not hold
+a checkout. Use a Git commit and a repository-relative path when recording
+provenance. Explicit input paths in open assignments, operational scripts and
+configuration continue to hold a checkout. Typed artifact pins inside a checkout
+hold it until their consumers use a durable route or the pin identifies exact
+bytes already retained in integrated Git history.
+
+Cleanup discards verified CPython caches backed by tracked source and leaves
+unidentified local files for review. It removes a clean checkout without force
+and records its retained branch, exact commit and discarded cache paths. It
+takes current unassigned demand into account without a fixed spare target.
+Admission reuses a compatible checkout first and can create one for the task
+when measured disk resources and inference capacity permit.

@@ -13,12 +13,15 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import time
 
 from batch import Batch, QueueBusy, timestamp
 from dispatch import DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
-from worktree_guard import connections, host_mount_paths, inspect
+from worktree_guard import (assignment_uses, campaign_uses, checkout_mounted, connections,
+                            generated_caches, host_mount_paths, inspect, process_uses_checkout,
+                            tracked_checkout_input)
 
 
 PLANNING_REFERENCES = ('PLAN.md', 'HANDOVER.md')
@@ -76,12 +79,6 @@ def policy(path):
     if c.get('retire_idle'):
         require(managed and isinstance(c.get('podman_socket'),str) and Path(c['podman_socket']).is_absolute(),
                 'Retirement requires a managed root and the host container service')
-    provenance = c.get('retirement_provenance', {})
-    require(isinstance(provenance, dict)
-            and all(name.startswith('integration/') and '..' not in PurePosixPath(name).parts
-                    and isinstance(blob, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', blob)
-                    for name, blob in provenance.items()),
-            'Retirement provenance requires exact inventory blob pins')
     require(not c.get('sync_integrated_workers') or c.get('reuse_only') or managed,
             'Guarded synchronization requires approved worker ownership')
     if c.get('reuse_only') or managed:
@@ -313,6 +310,7 @@ class Autonomy:
         reusable_base = git(self.c['repository'], 'rev-parse', self.c['reuse_ref'] + '^{commit}').decode().strip() if reuse else self.c['base']
         ancestors = set(git(self.c['repository'],'rev-list',reusable_base).decode().splitlines())
         unintegrated = {roots.get(r['task_id']) for r in snapshot['ready_receipts'] if r['final_commit'] not in ancestors}
+        mounts = None
         for name, reg in self.worker_registrations():
             root = reg['worktree']
             if root in busy or root in unintegrated or root in self.c['protected_worktrees']: continue
@@ -332,12 +330,21 @@ class Autonomy:
                     require(native['agent']=='build' and not native.get('fork')
                             and not denied.intersection({'*','bash','shell','edit','external_directory'}),
                             'Restricted or forked session is not a managed delivery worker')
+                    if self.checkout_input(root, reusable_base):
+                        continue
+                    if self.c.get('podman_socket'):
+                        if mounts is None:
+                            mounts = host_mount_paths(self.c['podman_socket'])
+                        if checkout_mounted(Path(root), mounts):
+                            continue
+                    if process_uses_checkout(root):
+                        continue
                 if reuse:
                     self.sync_worker(root,local,reusable_base,reg,client)
                 else:
                     require(local['head'] == reusable_base, 'Reuse requires the approved base')
                 return name, reg
-            except (DispatchError, OSError):
+            except (DispatchError, OSError, ValueError, subprocess.SubprocessError):
                 continue
         return None
 
@@ -371,14 +378,36 @@ class Autonomy:
         return (shutil.disk_usage(self.c['root']).free >= checkout_bytes + self.c.get('reserve_bytes', 0)
                 and (not usage.f_files or usage.f_favail >= len(entries)*2))
 
-    def retire_surplus(self, snapshot, pool):
+    def campaign_tips(self):
+        return git(self.c['repository'], 'for-each-ref', '--format=%(objectname)',
+                   'refs/review-campaigns').decode().splitlines()
+
+    def checkout_input(self, root, target, campaigns=None):
+        repo = self.c['repository']
+        if campaigns is None:
+            campaigns = self.campaign_tips()
+        if tracked_checkout_input(repo, target, root) or campaign_uses(repo, campaigns, root):
+            return True
+        consumers = self.d.db.execute("SELECT spec FROM queued WHERE state IN ('pending','active','blocked','continuing') "
+                                      "AND instr(spec,?)", (root,)).fetchall()
+        intake = self.d.db.execute("SELECT payload FROM autonomy_item WHERE state='pending' AND instr(payload,?)",
+                                   (root,)).fetchall()
+        return (any(assignment_uses(root, json.loads(row[0])) for row in consumers)
+                or any(assignment_uses(root, {'text': row[0]}) for row in intake))
+
+    def retire_surplus(self, snapshot):
         """Reclaim clean integrated checkouts; Git retains the branch and evidence."""
         repo = self.c['repository']
+        managed = Path(self.c['managed_worktrees'])
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
         target = git(repo,'rev-parse',self.c['reuse_ref']).decode().strip()
         ancestors = set(git(repo,'rev-list',target).decode().splitlines())
-        completed = {t['task_id'] for t in snapshot['ready_receipts']
-                     if t['verified_delivery'] and t['final_commit'] in ancestors}
+        accounted = {t['task_id'] for t in snapshot['tasks'] if t.get('task_state')=='accounted'
+                     and t.get('stage')=='ready' and not t['worktree_reserved']}
+        completed = {t['task_id'] for t in snapshot['ready_receipts'] if t['final_commit'] in ancestors
+                     and (t['verified_delivery'] or t['task_id'] in accounted)}
+        completed.update(t['task_id'] for t in snapshot['tasks'] if t.get('queue_state')=='deferred'
+                         and t.get('task_state')=='not_submitted' and not t['worktree_reserved'])
         heads = dict(line.split(' ',1) for line in
                      git(repo,'for-each-ref','--format=%(refname) %(objectname)','refs/heads').decode().splitlines())
         seen = {}
@@ -387,12 +416,15 @@ class Autonomy:
         eligible = []
         for _,reg in self.worker_registrations():
             root = reg['worktree']
-            if (root in busy or root in self.c['protected_worktrees'] or not seen.get(root)
-                    or not completed.issuperset(seen[root]) or heads.get(reg['branch']) not in ancestors):
+            path = Path(root)
+            if (root in busy or root in self.c['protected_worktrees'] or root == repo or path == managed
+                    or not path.is_relative_to(managed) or path.resolve() != path
+                    or not completed.issuperset(seen.get(root,())) or heads.get(reg['branch']) not in ancestors):
                 continue
             eligible.append(reg)
-        spares = pool['capacity']-pool['external']
-        if len({reg['worktree'] for reg in eligible}) <= (spares if self.checkout_fits() else 0):
+        demand = self.d.db.execute("SELECT count(*) FROM autonomy_item WHERE policy=? AND state='pending'",
+                                   (self.c['id'],)).fetchone()[0]
+        if len({reg['worktree'] for reg in eligible}) <= demand:
             return
         journal = Path(self.c['root'])/'retirement-receipts.jsonl'
         records = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
@@ -403,40 +435,27 @@ class Autonomy:
                 out.write(encoded(value)+'\n')
                 out.flush()
                 os.fsync(out.fileno())
-        def is_mounted(path, mount_tables):
-            mounts, binds = mount_tables
-            return any(m.is_relative_to(path) for m in mounts|binds) or any(path.is_relative_to(b) for b in binds)
         mounts = host_mount_paths(self.c['podman_socket'])
-        # Give one checkout its complete safety check per sweep. Deferred
-        # candidates rotate, so reference or server checks cannot starve intake.
+        # Rotate past deferred candidates on subsequent checks.
         selected = list(reversed(eligible))
         reg = selected[self.retire_cursor % len(selected)]
         self.retire_cursor += 1
         root = reg['worktree']
         path = Path(root)
-        if root in unresolved or is_mounted(path,mounts):
+        if root in unresolved or checkout_mounted(path,mounts):
             return
-        # Don't retire a tracked input route or a manually claimed campaign lane.
         def reference_heads():
-            campaigns = git(repo,'for-each-ref','--format=%(objectname)','refs/review-campaigns').decode().splitlines()
-            return [git(repo,'rev-parse',self.c['reuse_ref']).decode().strip(), *campaigns]
+            return [git(repo,'rev-parse',self.c['reuse_ref']).decode().strip(), *self.campaign_tips()]
 
         refs = reference_heads()
         if refs[0] != target:
             return
-        matches = subprocess.run(['git','-C',repo,'grep','-F','-l','-z','-e',root,*refs,'--'],capture_output=True)
-        if matches.returncode not in (0,1):
+        if self.checkout_input(root, target, refs[1:]):
             return
-        inventory = self.c.get('retirement_provenance', {})
-        for match in matches.stdout.decode().split('\0')[:-1]:
-            commit, _, name = match.partition(':')
-            if name not in inventory or git(repo,'rev-parse',commit+':'+name).decode().strip()!=inventory[name]:
-                return
         with self.batch.lock():
             if any(t['worktree']==root and t['worktree_reserved'] for t in report(self.d.path)['tasks']):
                 return
-            if self.d.db.execute("SELECT 1 FROM queued WHERE state IN ('pending','active','blocked','continuing') AND instr(spec,?) LIMIT 1",
-                                 (root,)).fetchone():
+            if self.checkout_input(root, target, refs[1:]):
                 return
             try:
                 local = identity(root)
@@ -453,12 +472,17 @@ class Autonomy:
             if any((Path(local['git_dir'])/name).exists() for name in
                    ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')):
                 return
-            if git(root,'ls-files','--others','--ignored','--exclude-standard','-z'):
+            caches, held = generated_caches(root)
+            if held:
                 return
-            if is_mounted(path,host_mount_paths(self.c['podman_socket'])) or identity(root)!=local or reference_heads()!=refs:
+            if (checkout_mounted(path,host_mount_paths(self.c['podman_socket'])) or process_uses_checkout(root)
+                    or identity(root)!=local or reference_heads()!=refs or generated_caches(root)!=(caches,held)):
                 return
-            intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now()}
+            intent={'worktree':root,'branch':local['branch'],'head':local['head'],'recorded_at':now(),
+                    'discarded_generated_caches':sorted(caches)}
             append({**intent,'stage':'retiring'})
+            for relative in caches:
+                (path/relative).unlink()
             result=subprocess.run(['git','-C',repo,'worktree','remove','--',root],capture_output=True,timeout=45)
             require(result.returncode==0 and not path.exists()
                     and git(repo,'rev-parse',local['branch']).decode().strip()==local['head'],
@@ -504,7 +528,7 @@ class Autonomy:
         if source not in ('planner','operator-policy'):
             context['parent_delivery'] = next((r for r in report(self.d.path)['ready_receipts'] if r['task_id']==source), None)
         boundary = self.c.get('native_profiles', {}).get(item['kind'], 'OFFLINE ONLY: no container/socket/network/native execution or package/source/environment changes. fixture permits host-only tests after confirming all external/native effects are mocked.')
-        context['current_assignments'] = [{k:t.get(k) for k in ('task_id','queue_state','worktree','dependencies')} for t in report(self.d.path)['tasks'] if t['queue_state'] in ('active','pending','blocked','continuing')]
+        context['current_assignments'] = [{k:t.get(k) for k in ('task_id','queue_state','dependencies')} for t in report(self.d.path)['tasks'] if t['queue_state'] in ('active','pending','blocked','continuing')]
         context['proposal_feedback'] = [{'task':r['task_id'],**json.loads(r['detail'])} for r in self.d.db.execute(
             'SELECT task_id,detail FROM autonomy_seen WHERE policy=? ORDER BY rowid DESC LIMIT 20',(self.c['id'],))]
         own = {r[0] for r in self.d.db.execute('SELECT task_id FROM autonomy_item WHERE policy=?',(self.c['id'],))}
@@ -535,9 +559,16 @@ class Autonomy:
     def maintain(self, result):
         if self.c.get('retire_idle'):
             try:
-                retired = self.retire_surplus(report(self.d.path),self.batch.pool(self.c['pool']))
-                if retired:
-                    result['retired'] = retired
+                # Keep cleanup responsive to admissions even with a large old fleet.
+                deadline = time.monotonic() + 4
+                while True:
+                    cursor = self.retire_cursor
+                    snapshot = report(self.d.path)
+                    retired = self.retire_surplus(snapshot)
+                    if retired:
+                        result.setdefault('retirements', []).append(retired)
+                    if self.retire_cursor == cursor or time.monotonic() >= deadline:
+                        break
             except (DispatchError,OSError,ValueError,KeyError,subprocess.SubprocessError) as error:
                 result['cleanup_wait'] = type(error).__name__ + ': ' + str(error)[:200]
 
