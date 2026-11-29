@@ -760,18 +760,22 @@ class Autonomy:
                 return {'state':'planning_requires_operator_seed'}
             native_scopes = set(self.c.get('native_scopes', []))
             planning_scope = min(planning_scopes, key=lambda scope: scope in native_scopes)
-            # A new delivery completion can trigger another bounded proposal pass;
-            # clock ticks, planning completions and unchanged blocks cannot.
+            # A finished delivery or a newly integrated input can advance the frontier.
+            # Planning receipts and unrelated target commits cannot.
             progress = sorted((r['task_id'], r['final_commit']) for r in snapshot['ready_receipts']
                               if r.get('purpose', 'delivery')=='delivery')
             if self.c.get('managed_worktrees'):
                 target = git(self.c['repository'], 'rev-parse', self.c['reuse_ref']).decode().strip()
                 inputs = [git(self.c['repository'], 'rev-parse', target + ':' + path).decode().strip()
                           for path in PLANNING_REFERENCES]
-                progress = [progress, inputs, self.c['scopes']]
+                ancestors = set(git(self.c['repository'], 'rev-list', target).decode().splitlines())
+                integrated = [task for task, commit in progress if commit in ancestors]
+                progress = [progress, integrated, inputs, self.c['scopes']]
                 if self.c.get('standing_native_profiles'):
                     progress.append({kind:(scopes,self.c['native_profiles'][kind])
                                     for kind,scopes in self.c['standing_native_profiles'].items()})
+                if self.c.get('reviewed_native_holds'):
+                    progress.append(self.c['reviewed_native_holds'])
             key = 'propose-' + digest(progress)[:20]
             if not self.d.db.execute('SELECT 1 FROM autonomy_item WHERE policy=? AND key=?', (self.c['id'],key)).fetchone():
                 self.add({'key':key,'scope':planning_scope,'kind':'offline',

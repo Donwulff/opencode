@@ -156,6 +156,29 @@ class AutonomyTests(unittest.TestCase):
         self.assertNotEqual(first['key'],latest['key'])
         self.assertEqual(json.loads(latest['detail'])['reference_origins']['HANDOVER.md'],self.git('rev-parse','HEAD'))
 
+    def test_managed_planning_wakes_when_verified_delivery_integrates(self):
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture', reuse_only=True)
+        self.git('checkout','-b','delivery')
+        self.git('commit','--allow-empty','-m','Frozen delivery')
+        delivery = self.git('rev-parse','HEAD')
+        self.git('checkout','fixture')
+        snapshot = {'tasks':[], 'ready_receipts':[
+            {'task_id':'completed-test', 'purpose':'delivery', 'verified_delivery':True, 'final_commit':delivery}]}
+
+        def finish_planner(expected_count):
+            self.auto.tick()
+            rows = self.dispatcher.db.execute("SELECT key FROM autonomy_item WHERE source='planner' ORDER BY rowid").fetchall()
+            self.assertEqual(len(rows), expected_count)
+            self.auto.save(rows[-1]['key'], 'completed', {})
+
+        with patch.object(self.auto, 'worker', return_value=None), patch('autonomy.report', return_value=snapshot):
+            finish_planner(1)
+            finish_planner(1)
+            self.git('merge','--ff-only','delivery')
+            finish_planner(2)
+            self.git('commit','--allow-empty','-m','Unrelated observer bookkeeping')
+            finish_planner(2)
+
     def test_transient_pre_admission_failure_keeps_work_pending(self):
         self.auto.add(self.item(),'operator-policy')
         with patch.object(self.auto, 'worker', side_effect=DispatchError('Host resource probe failed')):
