@@ -400,6 +400,18 @@ class AutonomyTests(unittest.TestCase):
         self.finish(task,[]);self.auto.tick();self.auto.tick()
         self.assertEqual(self.dispatcher.db.execute("SELECT count(*) FROM autonomy_item WHERE source='planner'").fetchone()[0],1)
 
+    def test_planning_prompt_matches_the_two_file_grant(self):
+        self.auto.tick()
+        spec, = self.dispatcher.db.execute('SELECT spec FROM queued').fetchone()
+        spec = json.loads(spec)
+        prompt = spec['text'].split('\nOperator-policy-bound task data:\n')[0]
+        self.assertEqual(spec['purpose'], 'planning')
+        self.assertEqual(len(spec['paths']), 2)
+        for path in spec['paths']:
+            self.assertIn(path, prompt)
+        self.assertNotIn('artifact-sha256.json', prompt)
+        self.assertIn('artifact-sha256.json', self.auto.prompt(self.item(), 'delivery-1', 'operator-policy'))
+
     def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
         self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
                               'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},

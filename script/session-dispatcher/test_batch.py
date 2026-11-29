@@ -223,6 +223,26 @@ class BatchTests(unittest.TestCase):
         self.api.sessions[sid]['active'] = True
         self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
 
+    def test_late_usage_releases_inference_without_releasing_delivery_hold(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        (self.repo/'extra.txt').write_text('Out-of-scope fixture.\n')
+        self.git('add','extra.txt')
+        self.git('commit','-m','Held delivery\n\nOpenCode-Task: doc-1')
+        self.api.finish()
+        self.batch.tick(self.at)
+        sid = 'ses_fixture'
+        task = self.dispatcher.task('doc-1')
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'needs_review')
+        self.api.append(sid,'session.usage.recorded',source='title')
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        with self.assertRaisesRegex(DispatchError,'advanced after verification'):
+            self.dispatcher.client_factory(self.api.connection).viewed_suffix(sid,task['cursor'])
+        with self.assertRaisesRegex(DispatchError,'reserves'):
+            self.approve()
+        self.api.append(sid,'session.tool.called')
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
     def test_held_restart_releases_only_inference_at_an_exact_terminal_cursor(self):
         self.enqueue()
         self.batch.tick(self.at)

@@ -132,9 +132,10 @@ class Client:
                 "Current event tail is not retained; launch with events.persist=true")
         return marker
 
-    def viewed_suffix(self, session_id, cursor):
+    def viewed_suffix(self, session_id, cursor, *, allow_usage=False):
         """Validate read acknowledgements without changing the frozen task proof."""
         tail, marker, views = cursor, None, []
+        seen = set()
         for event in self.events(session_id, cursor):
             require(marker is None, "Events followed the replay watermark")
             if event.get("type") == "log.synced":
@@ -146,10 +147,14 @@ class Client:
                     "Wrong session in post-verification replay")
             seq, event_id = durable.get("seq"), event.get("id")
             require(type(seq) is int and seq == tail + 1 and isinstance(event_id, str)
-                    and event_id.startswith("evt_") and event_id not in {view["id"] for view in views},
+                    and event_id.startswith("evt_") and event_id not in seen,
                     "Post-verification event gap or conflicting replay")
-            require(event.get("type") == "session.viewed", "Original session advanced after verification")
-            views.append({"id": event_id, "seq": seq, "hash": digest(event)})
+            kind = event.get("type")
+            require(kind == "session.viewed" or (allow_usage and kind == "session.usage.recorded"),
+                    "Original session advanced after verification")
+            if kind == "session.viewed":
+                views.append({"id": event_id, "seq": seq, "hash": digest(event)})
+            seen.add(event_id)
             tail = seq
         require(type(marker) is int and marker == tail,
                 "Post-verification replay is incomplete; retained events are required")

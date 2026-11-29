@@ -129,7 +129,8 @@ def inference_held(db, row, client):
             and row['issue'] is None and row['hazard'] is None):
         try:
             if client.idle(row['session_id']):
-                client.viewed_suffix(row['session_id'], row['cursor'])
+                # Provider usage can arrive after terminal success without opening a run.
+                client.viewed_suffix(row['session_id'], row['cursor'], allow_usage=True)
                 return False  # Settled inference only; Git/unit/branch leases are untouched.
         except DispatchError:
             pass  # Missing retention, foreign input or uncertainty retains capacity.

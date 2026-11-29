@@ -516,6 +516,14 @@ class Autonomy:
 
     def prompt(self, item, task, source):
         template = Path(__file__).with_name('templates').joinpath('autonomy.txt').read_text()
+        directory = 'integration/'+task+'/'
+        if source == 'planner':
+            output = (f'Planning output contract. Write exactly {directory}README.md and '
+                      f'{directory}followups.json. Stage those two files by name and verify the staged '
+                      'path list before committing. The dispatcher records their Git object identities.')
+        else:
+            output = (f'Delivery output contract. Keep all outputs in {directory} and pin every '
+                      'retained file with artifact-sha256.json.')
         context = {'base': self.c['base'], 'scope': item['scope'], 'scope_authorization': self.c['scopes'][item['scope']],
                    'recipe': item['kind'], 'objective': item['objective'], 'references': item['references'],
                    'allowed_scopes': self.c['scopes'], 'task': task}
@@ -534,7 +542,8 @@ class Autonomy:
             if r['task_id'] in own][-32:]
         context['available_followup_recipes'] = ['offline','fixture',*self.c.get('native_profiles',{})]
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
-        return template.replace('$EXECUTION_BOUNDARY',boundary).replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n' + json.dumps(context, indent=2)
+        return (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
+                .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n' + json.dumps(context, indent=2))
 
     def tick(self):
         fd = os.open(str(Path(self.c['root']) / 'writer.lock'), os.O_RDWR | os.O_CREAT, 0o600)

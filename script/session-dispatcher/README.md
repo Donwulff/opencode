@@ -627,6 +627,9 @@ raw issue bodies are omitted; issue IDs point back to existing task status.
 Multiple reasons for one reserved session count as one occupied slot. Accounted
 historical failures retain their evidence and are distinguished from current
 holds; manually closed checkpoints are not labelled verified deliveries.
+A successful, idle session can release its inference slot after late usage
+accounting. The delivery, worktree lease and integration proof keep their
+existing checks.
 
 Add an explicit loopback inference endpoint to check the actual backend as well:
 
