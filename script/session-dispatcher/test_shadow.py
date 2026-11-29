@@ -99,6 +99,37 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(held['stage'],'creating_session');self.assertEqual(len(self.api.creates),1)
         self.assertIsNone(self.dispatcher.db.execute("SELECT 1 FROM queued WHERE task_id=?",(held['shadow_task'],)).fetchone())
 
+    def test_empty_advisory_submission_releases_only_inference_and_preserves_case(self):
+        case = self.capture()
+        sid = case['session_id']
+        self.configure(capacity=1)
+
+        class LostBeforeAdmission(Client):
+            def json(self, method, path, payload=None):
+                if method == 'POST' and path == f'/api/session/{sid}/prompt':
+                    raise DispatchError('Submission never reached the server')
+                return super().json(method,path,payload)
+
+        self.dispatcher.client_factory = lambda _: LostBeforeAdmission(self.api)
+        self.batch.tick(self.at)
+        self.batch.tick(self.at)
+        task = case['shadow_task']
+        original = self.batch.life.unit(task)
+        checkout = Path(case['directory'])
+        unexpected = checkout/'unexpected.txt'
+        unexpected.write_text('Possible effect\n')
+        self.assertEqual(self.shadow.collect()[0]['stage'],'queued')
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+        unexpected.unlink()
+        held = self.shadow.collect()[0]
+        self.assertEqual(held['stage'],'needs_review')
+        self.assertEqual(held['input_hash'],case['input_hash'])
+        self.assertEqual(self.batch.life.unit(task),original)
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        self.assertEqual(len(self.api.posts),1)
+        self.api.sessions[sid]['inbox']['msg_late'] = {'id':'msg_late'}
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
     def test_contradictory_review_retains_report_but_requires_escalation(self):
         case = self.finish(self.capture(), issues=['Frozen prerequisite is absent.'],
                            escalation=['conflicting_evidence'])

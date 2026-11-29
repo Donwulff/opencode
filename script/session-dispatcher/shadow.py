@@ -12,7 +12,7 @@ import re
 import subprocess
 import tarfile
 
-from batch import Batch, QueueBusy, timestamp
+from batch import Batch, QueueBusy, empty_shadow_attempt, stopped_without_terminal, timestamp
 from datetime import datetime, timezone
 from dispatch import Dispatcher, DispatchError, digest, git, require
 from operations import report, review_ready
@@ -227,8 +227,26 @@ class Shadow:
 
     def _collect(self):
         for case in self.cases():
-            row = self.d.db.execute('SELECT state FROM queued WHERE task_id=?',(case['shadow_task'],)).fetchone()
-            if case['stage'] in ('complete','needs_review') or not row or row[0]!='ready': continue
+            task_id = case['shadow_task']
+            row = self.d.db.execute('SELECT state FROM queued WHERE task_id=?',(task_id,)).fetchone()
+            if case['stage'] in ('complete','needs_review') or not row:
+                continue
+            state = row[0]
+            if state == 'active':
+                task = self.d.db.execute('SELECT * FROM task WHERE id=?',(task_id,)).fetchone()
+                if empty_shadow_attempt(task) and stopped_without_terminal(self.d.db,task):
+                    try:
+                        self.batch.defer_idle(task_id,'Empty, settled advisory review submission',empty_shadow=True)
+                        state = 'deferred'
+                    except QueueBusy:
+                        raise
+                    except DispatchError:
+                        continue  # The checkout or session may still acquire effects.
+            if state == 'deferred':
+                case.update(stage='needs_review',error='Deferred advisory attempt has no completed result')
+                self.save(case)
+            if state != 'ready':
+                continue
             unit = self.d.db.execute('SELECT detail FROM unit WHERE task_id=?',(case['shadow_task'],)).fetchone()
             task = self.d.task(case['shadow_task']);proof = json.loads(task['verification']);tip = proof['commit']
             try:

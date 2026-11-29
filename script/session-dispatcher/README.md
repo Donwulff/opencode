@@ -1073,6 +1073,9 @@ Frozen archive format and manifest checks run before shadow admission. An
 unchanged failed check stays held without a new review. `known_correction_anchors`
 identifies exact existing correction records for offline follow-ups. The
 observer uses the approved offline recipe for those follow-ups.
+An idle advisory session with an empty, reconciled journal and a clean frozen
+checkout releases its inference reservation. The case remains held for review,
+and its frozen inputs and session history are preserved.
 
 Start a standing managed observer with `runner.py start --continuous` and an
 explicit policy. Set that policy's `until` and its continuous shadow policy's

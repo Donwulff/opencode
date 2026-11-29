@@ -36,6 +36,11 @@ def stopped_without_terminal(db, task):
     return True
 
 
+def empty_shadow_attempt(task):
+    return (task and task['cursor']==0 and not task['enqueued'] and not task['delivered']
+            and task['run_start'] is None and task['delivery_run'] is None)
+
+
 def settled_idle(client, task):
     try:
         if client.idle(task['session_id']):
@@ -309,11 +314,11 @@ class Batch:
             self.save(task_id, 'deferred', reason)
         return self.status()
 
-    def defer_idle(self, task_id, reason, *, through=None, effects_through=None):
+    def defer_idle(self, task_id, reason, *, through=None, effects_through=None, empty_shadow=False):
         require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
         require(through is None or effects_through is None, 'Select one held tail proof')
         with self.lock():
-            queued = self.d.db.execute("SELECT state,issue FROM queued WHERE task_id=?", (task_id,)).fetchone()
+            queued = self.d.db.execute("SELECT state,issue,spec FROM queued WHERE task_id=?", (task_id,)).fetchone()
             require(queued and (queued['state'] in ('active','blocked') or
                     queued['state']=='deferred' and queued['issue']==IDLE_DEFERRAL+reason),
                     "Only an interrupted enrolled task can be deferred here")
@@ -345,9 +350,14 @@ class Batch:
             self.d.reconcile(task_id)
             task = self.d.task(task_id)
             require(stopped_without_terminal(self.d.db, task), "No settled missing-terminal receipt")
+            if empty_shadow:
+                require(json.loads(queued['spec']).get('purpose')=='shadow_review' and empty_shadow_attempt(task),
+                        'Only a shadow review with an empty journal can be deferred automatically')
             reg = json.loads(task['registry'])
             client = self.d.client_factory(reg['connection'])
-            self.d.check_binding(reg, client)
+            local = self.d.check_binding(reg, client)
+            if empty_shadow:
+                require(local['head']==reg['head'] and not local['status'], 'Review checkout has possible effects')
             require(client.idle(task['session_id']), "Session still owns active or pending work")
             client.viewed_suffix(task['session_id'], task['cursor'])
             with self.d.atomic():
