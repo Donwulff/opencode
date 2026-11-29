@@ -594,6 +594,34 @@ class AutonomyTests(unittest.TestCase):
         self.batch.tick(self.at)
         self.assertEqual(len(self.api.posts), 1)
 
+    def test_standing_native_followup_uses_only_its_profile_scope_and_integrated_dependency(self):
+        self.c['scopes']['other'] = 'Independent fixtures'
+        self.c.update(native_profiles={'smoke':'Private ordinary smoke'},native_scopes=['tests','other'],
+                      native_operator_seeds_only=True,standing_native_profiles={'smoke':['tests']})
+        self.auto.add(self.item('prepare-smoke'),'operator-policy'); self.auto.tick()
+        parent, = self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='prepare-smoke'").fetchone()
+        item = {**self.item('ordinary-smoke'), 'kind':'smoke'}
+        with self.assertRaisesRegex(DispatchError,'integrated prerequisite'):
+            self.auto.add(item,'planner')
+        item['dependencies'] = [{'task':parent,'when':'integrated'}]
+        with self.assertRaisesRegex(DispatchError,'standing recipe'):
+            self.auto.add({**item,'scope':'other'},'planner')
+        self.assertTrue(self.auto.add(item,'planner'))
+        self.assertEqual(self.auto.batch.status()['tasks'][0]['task_id'],parent)
+
+    def test_reviewed_native_hold_requires_exact_tail_review_and_checkout(self):
+        reg,=self.dispatcher.db.execute("SELECT snapshot FROM registry WHERE name='worker'").fetchone()
+        item={'id':'old-native','state':'uncertain','hazard':'Execution restarted; repeated effects require review',
+              'terminal':'succeeded','issue':None,'enqueued':1,'delivered':1,
+              'run_start':20,'delivery_run':10,'cursor':24,'registry':reg}
+        self.c['reviewed_native_holds']={'old-native':{'head':self.git('rev-parse','HEAD'),
+            'cursor':24,'through':30,'event_hash':'f'*64,'review_commit':self.git('rev-parse','HEAD')}}
+        with patch('autonomy.settled_restart_tail',return_value='f'*64) as replay:
+            self.assertTrue(self.auto.reviewed_native_hold(item))
+            self.assertFalse(self.auto.reviewed_native_hold({**item,'cursor':25}))
+            replay.return_value='0'*64
+            self.assertFalse(self.auto.reviewed_native_hold(item))
+
     def test_final_review_completion_gets_another_collection_pass(self):
         path = self.aroot/'policy.json'
         path.write_text(json.dumps(self.c)); path.chmod(0o600)

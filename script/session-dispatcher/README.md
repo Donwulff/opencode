@@ -372,8 +372,13 @@ Invalid advisory results are held per case and cannot stop independent delivery.
 The collector retains the reported verdict and records an effective
 escalation when a routine report lists material issues or escalation flags.
 
-`native_operator_seeds_only: true` requires an explicit operator seed for every
-native recipe in that policy. `excluded_work` records exact out-of-scope work keys
+`native_operator_seeds_only: true` reserves native recipes for operator seeds
+unless `standing_native_profiles` binds a reusable recipe to its approved scopes.
+Automatic native follow-ups pin an integrated prerequisite. A legacy effects
+hold can be accounted for with `reviewed_native_holds`, which pins an integrated
+review, the frozen checkout, and the exact settled native event history. Its
+delivery and worktree receipts retain their own status.
+`excluded_work` records exact out-of-scope work keys
 and their reasons. `operator_seed_scopes` limits named scopes to explicit
 operator seeds. The automatic planner uses a scope outside that list, preferring
 general offline scopes. When every scope requires a seed, the observer reports

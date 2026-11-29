@@ -49,10 +49,11 @@ or this task's verified parent delivery;
 dependencies lists existing {"task": "EXISTING_TASK", "when": "verified|integrated|approved"}.
 Propose at most eight worthwhile tasks. Do not approve prerequisites, invent future
 IDs, repeat the current/completed gap, propose your own /learn or shadow-review task,
-or invent native permissions beyond the fixed profile policy. Native/release work requiring extra
-authority belongs in the blocker/next-dependency explanation for consequential review.
+or invent native permissions beyond the fixed profile policy. Use a standing native recipe
+for an applicable release follow-up once its exact input and integrated prerequisite are ready.
+Report any work requiring extra authority in the blocker or next dependency.
 For a PLANNING ONLY assignment, inspect and propose; implement no technical changes.
-An empty list stops planning until delivery progress changes the workset.
+An empty list stops planning until delivery progress or available recipes change the workset.
 Use completed_deliveries and proposal_feedback to find frozen outputs and understand
 rejected proposals. Correct an envelope/reference error rather than silently abandoning
 useful work. A held native execution is not permission to propose a synonym-key retry:

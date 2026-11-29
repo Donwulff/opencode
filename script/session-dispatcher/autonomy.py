@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import time
 
-from batch import Batch, QueueBusy, timestamp
+from batch import Batch, QueueBusy, restarted_hold, settled_restart_tail, timestamp
 from dispatch import DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
@@ -61,6 +61,18 @@ def policy(path):
     seed_scopes = c.get('operator_seed_scopes', [])
     require(isinstance(seed_scopes, list) and all(isinstance(s, str) and s in c['scopes'] for s in seed_scopes),
             'Operator-seed scopes must be authorized autonomy scopes')
+    standing = c.get('standing_native_profiles', {})
+    require(isinstance(standing, dict) and all(k in c.get('native_profiles', {}) and isinstance(scopes, list)
+            and scopes and all(scope in c.get('native_scopes', []) and scope not in seed_scopes for scope in scopes)
+            for k, scopes in standing.items()), 'Standing native recipes must bind authorized scopes')
+    closed = c.get('reviewed_native_holds', {})
+    require(isinstance(closed, dict) and all(isinstance(v, dict)
+            and set(v)=={'head','cursor','through','event_hash','review_commit'}
+            and all(isinstance(v[k],str) and re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}',v[k])
+                    for k in ('head','review_commit')) and isinstance(v['event_hash'],str)
+            and re.fullmatch('[a-f0-9]{64}',v['event_hash']) and type(v['cursor']) is int
+            and type(v['through']) is int and v['through']>v['cursor'] for v in closed.values()),
+            'Reviewed native holds must pin the exact historical effects evidence')
     anchors = c.get('known_correction_anchors',[])
     require(isinstance(anchors,list) and all(isinstance(a,str) and a.startswith('integration/')
             and '..' not in PurePosixPath(a).parts for a in anchors),'Invalid authorized correction anchors')
@@ -161,14 +173,17 @@ class Autonomy:
             require(old[0] == encoded(value), 'Work key already names a different proposal')
             return False  # The recorded assignment already pins its references.
         if value['kind'] in self.c.get('native_profiles', {}):
-            require(not self.c.get('native_operator_seeds_only') or source == 'operator-policy',
-                    'Native execution requires a pinned operator seed')
+            if self.c.get('native_operator_seeds_only') and source != 'operator-policy':
+                require(value['scope'] in self.c.get('standing_native_profiles', {}).get(value['kind'], []),
+                        'Native execution requires a pinned operator seed or a standing recipe')
+                require(any(edge['when']=='integrated' for edge in value['dependencies']),
+                        'Standing native follow-up must pin an integrated prerequisite')
             held = self.d.db.execute("""SELECT t.* FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id
                 JOIN task t ON t.id=q.task_id WHERE a.policy=? AND json_extract(a.payload,'$.scope')=?
                 AND q.state IN ('blocked','continuing')
                 AND (t.hazard IS NOT NULL OR t.issue IS NOT NULL OR q.issue IS NOT NULL)""",
                 (self.c['id'],value['scope'])).fetchall()
-            require(all(self.preflight_only(task) for task in held),
+            require(all(self.preflight_only(task) or self.reviewed_native_hold(task) for task in held),
                     'Native effects in this scope require review before another execution proposal')
         commits = [self.c['base']]
         if source == 'planner' and self.c.get('managed_worktrees'):
@@ -221,6 +236,20 @@ class Autonomy:
             return False
         client.viewed_suffix(reg['session_id'],task['cursor'])
         return True  # Operator-reviewed no-effect intent; the original hold remains.
+
+    def reviewed_native_hold(self, task):
+        pin = self.c.get('reviewed_native_holds', {}).get(task['id'])
+        if not pin or task['cursor'] != pin['cursor'] or not restarted_hold(task):
+            return False
+        finished = subprocess.run(['git','-C',self.c['repository'],'merge-base','--is-ancestor',pin['review_commit'],
+                                   self.c.get('reuse_ref','HEAD')],capture_output=True)
+        if finished.returncode:
+            return False
+        reg = json.loads(task['registry'])
+        client = self.d.client_factory(reg['connection'])
+        local = self.d.check_binding(reg,client)
+        return (local['head']==pin['head'] and not local['status'] and self.activity(reg['worktree'])
+                and settled_restart_tail(self.d.db,client,task,pin['through'])==pin['event_hash'])
 
     def task_budget_reached(self):
         limit = self.c['max_tasks']
@@ -548,7 +577,10 @@ class Autonomy:
         context['completed_deliveries'] = [{'task':r['task_id'],'commit':r['final_commit'],
             'record':'integration/'+r['task_id']+'/'} for r in snapshot['ready_receipts']
             if r['task_id'] in own][-32:]
-        context['available_followup_recipes'] = ['offline','fixture',*self.c.get('native_profiles',{})]
+        standing = self.c.get('standing_native_profiles', {})
+        context['available_followup_recipes'] = ['offline','fixture',*(standing if self.c.get('native_operator_seeds_only')
+                                                                       else self.c.get('native_profiles',{}))]
+        context['standing_native_recipe_scopes'] = standing
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
         return (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
                 .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n' + json.dumps(context, indent=2))
@@ -737,10 +769,13 @@ class Autonomy:
                 inputs = [git(self.c['repository'], 'rev-parse', target + ':' + path).decode().strip()
                           for path in PLANNING_REFERENCES]
                 progress = [progress, inputs, self.c['scopes']]
+                if self.c.get('standing_native_profiles'):
+                    progress.append({kind:(scopes,self.c['native_profiles'][kind])
+                                    for kind,scopes in self.c['standing_native_profiles'].items()})
             key = 'propose-' + digest(progress)[:20]
             if not self.d.db.execute('SELECT 1 FROM autonomy_item WHERE policy=? AND key=?', (self.c['id'],key)).fetchone():
                 self.add({'key':key,'scope':planning_scope,'kind':'offline',
-                          'objective':'PLANNING ONLY: inspect the pinned roadmap and completed task records. Propose independent implementation, portable-regression or release-engineering follow-ups within the authorized scopes. Read existing evidence first; do not reopen closed gates, repeat reports, launch discovery or create work merely to fill capacity. Return an empty tasks list and precise reason if no useful unblocked work remains.',
+                          'objective':'PLANNING ONLY: inspect the pinned roadmap and completed task records. Propose independent implementation, ordinary release-engineering, and qualification follow-ups. Advance into an applicable standing native recipe when its exact input and integrated prerequisite are available and host-only work is complete. Read existing evidence first; do not reopen closed gates, repeat reports, launch discovery or create work merely to fill capacity. Return an empty tasks list and precise reason if no useful unblocked work remains.',
                           'references':list(PLANNING_REFERENCES),'dependencies':[]}, 'planner')
                 rows=self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND key=?", (self.c['id'],key)).fetchall()
         for row in rows[:max(0,self.c['backlog']-len(pending))]:
