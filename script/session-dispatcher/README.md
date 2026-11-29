@@ -1081,8 +1081,9 @@ configuration continue to hold a checkout. Typed artifact pins inside a checkout
 hold it until their consumers use a durable route or the pin identifies exact
 bytes already retained in integrated Git history.
 
-Cleanup discards verified CPython caches backed by tracked source and leaves
-unidentified local files for review. It removes a clean checkout without force
+Cleanup discards recognized CPython caches with tracked source or bytecode
+matching the installed interpreter. It leaves unidentified local files for
+review and removes a clean checkout without force. It
 and records its retained branch, exact commit and discarded cache paths. It
 takes current unassigned demand into account without a fixed spare target.
 Admission reuses a compatible checkout first and can create one for the task

@@ -89,6 +89,10 @@ class AutonomyTests(unittest.TestCase):
         snapshot = {'tasks':[{'worktree':str(worker),'task_id':'retire-1','worktree_reserved':False}],
                     'ready_receipts':[{'task_id':'retire-1','final_commit':branch_tip,'verified_delivery':True}]}
         cache = Path(py_compile.compile(str(worker/'module.py'),doraise=True))
+        generated = worker/'generated.py'
+        generated.write_text('VALUE = 2\n')
+        orphan = Path(py_compile.compile(str(generated),doraise=True))
+        generated.unlink()
         (worker/'required.scratch').write_bytes(b'evidence')
         with patch('autonomy.host_mount_paths', return_value=(set(), set())):
             self.assertIsNone(self.auto.retire_surplus(snapshot))
@@ -103,7 +107,8 @@ class AutonomyTests(unittest.TestCase):
             self.dispatcher.db.execute("UPDATE autonomy_item SET state='completed' WHERE key='work-awaiting-checkout'")
             retired = self.auto.retire_surplus(snapshot)
             self.assertEqual(retired['head'],branch_tip)
-            self.assertEqual(retired['discarded_generated_caches'],[str(cache.relative_to(worker))])
+            self.assertEqual(retired['discarded_generated_caches'],
+                             sorted(str(path.relative_to(worker)) for path in (cache, orphan)))
         self.assertFalse(worker.exists())
         self.assertEqual(self.git('rev-parse','retire'),branch_tip)
 

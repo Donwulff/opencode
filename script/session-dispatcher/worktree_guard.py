@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 import hashlib
 import http.client
+from importlib.util import MAGIC_NUMBER
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import re
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 
 from dispatch import Client, DispatchError, git, now, require
@@ -105,19 +107,22 @@ def generated_caches(root):
 
     for relative in ignored:
         path = root/relative
-        family = re.fullmatch(r'(.+)\.cpython-[0-9]+(?:\.opt-[0-9]+)?\.pyc',path.name)
+        family = re.fullmatch(r'(.+)\.(cpython-[0-9]+)(?:\.opt-[0-9]+)?\.pyc',path.name)
         if family and path.parent.name == '__pycache__':
             source = (path.parent.parent/(family.group(1)+'.py')).relative_to(root)
             info = path.lstat()
-            if (source.as_posix() in tracked and (root/source).is_file() and (root/source).resolve()==root/source
-                    and stat.S_ISREG(info.st_mode) and path.resolve()==path and info.st_nlink==1):
+            if stat.S_ISREG(info.st_mode) and path.resolve()==path and info.st_nlink==1:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd,'rb') as cache:
                     header = cache.read(16)
                     if fingerprint(os.fstat(cache.fileno())) != fingerprint(info):
                         review.append(relative)
                         continue
-                if len(header)==16 and header[2:4]==b'\r\n' and int.from_bytes(header[4:8],'little') in (0,1,3):
+                tracked_source = (source.as_posix() in tracked and (root/source).is_file()
+                                  and (root/source).resolve() == root/source)
+                local_magic = (family.group(2) == sys.implementation.cache_tag and header[:4] == MAGIC_NUMBER)
+                if (len(header) == 16 and header[2:4] == b'\r\n'
+                        and int.from_bytes(header[4:8], 'little') in (0,1,3) and (tracked_source or local_magic)):
                     caches[relative] = fingerprint(info)
                     continue
         review.append(relative)
