@@ -271,6 +271,11 @@ class BatchTests(unittest.TestCase):
         self.assertIsNone(self.batch.availability('gpu',self.at))
         with self.assertRaisesRegex(DispatchError,'reserves'):
             self.approve()
+        self.dispatcher.reconcile('doc-1')
+        self.assertEqual(self.dispatcher.task('doc-1')['cursor'],terminal)
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+        self.batch.defer_idle('doc-1','Keep effects held',effects_through=terminal)
+        self.assertIsNone(self.batch.availability('gpu',self.at))
         self.api.append(sid,'session.execution.started')
         self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
 

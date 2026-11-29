@@ -99,7 +99,7 @@ def restarted_hold(task):
 def settled_restart_tail(db, client, task, through):
     """Confirm a held restart has ended without changing delivery attribution or effects."""
     start, cursor, sid = task['run_start'], task['cursor'], task['session_id']
-    require(through>cursor and client.idle(sid), 'Restart tail is not settled')
+    require(through>=cursor and through>start and client.idle(sid), 'Restart tail is not settled')
     events = retained_tail(client, sid, start-1, through, 512)
     execution = [e['type'] for e in events if e['type'].startswith('session.execution.')]
     require(execution==['session.execution.started','session.execution.succeeded']
@@ -149,9 +149,10 @@ def inference_held(db, row, client):
         restart = receipt.get('restart')
         receipt_matches_hold = (completed_hold if restart is None
                                 else restarted_hold(row) and restart==row['run_start'])
-        if receipt_matches_hold and receipt.get('session')==row['session_id'] and receipt.get('cursor')==row['cursor'] \
-                and type(receipt.get('through')) is int and receipt['through']>row['cursor']:
-            return not settled_idle(client, {**dict(row),'cursor':receipt['through']})
+        through = receipt.get('through')
+        if (receipt_matches_hold and receipt.get('session')==row['session_id'] and receipt.get('cursor')==row['cursor']
+                and type(through) is int and (through>row['cursor'] or restart is not None and through==row['cursor'])):
+            return not settled_idle(client, {**dict(row),'cursor':through})
     if queued is None and stopped_without_terminal(db, row):
         learning_hold = db.execute("""SELECT 1 FROM unit u JOIN queued q ON q.task_id=u.task_id
             JOIN task t ON t.id=u.task_id

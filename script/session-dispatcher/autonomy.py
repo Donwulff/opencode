@@ -71,7 +71,7 @@ def policy(path):
             and all(isinstance(v[k],str) and re.fullmatch('[a-f0-9]{40}|[a-f0-9]{64}',v[k])
                     for k in ('head','review_commit')) and isinstance(v['event_hash'],str)
             and re.fullmatch('[a-f0-9]{64}',v['event_hash']) and type(v['cursor']) is int
-            and type(v['through']) is int and v['through']>v['cursor'] for v in closed.values()),
+            and type(v['through']) is int and v['through']>=v['cursor'] for v in closed.values()),
             'Reviewed native holds must pin the exact historical effects evidence')
     anchors = c.get('known_correction_anchors',[])
     require(isinstance(anchors,list) and all(isinstance(a,str) and a.startswith('integration/')
