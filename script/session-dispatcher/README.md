@@ -69,7 +69,8 @@ resources. Do not use active investigation sessions for the example.
   },
   "update": "disable",
   "share": "disabled",
-  "warming": false
+  "warming": false,
+  "experimental": { "full_codemode": false, "home_memory": false }
 }
 ```
 
@@ -84,6 +85,9 @@ It listens only on loopback, writes a mode-600 `connection.json`, and isolates
 XDG data/config/cache/state and OpenCode's home/tmp paths. It does not register
 with the normal managed service. Project config and Claude config are disabled;
 do not add external packages/plugins to this dedicated host's configuration.
+The launcher explicitly disables `full_codemode` and `home_memory` before
+loading the server, including on future starts. Keep both flags false in the
+dedicated configuration so the running service can resolve the same values.
 The minimal host does not install managed restart recovery. Restarting it retains
 sessions/events but does not itself resume an interrupted assignment. Native
 managed hosts can have their own restart/retry behavior; message admission does

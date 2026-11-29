@@ -21,6 +21,8 @@ if (settings.warming !== false || settings.update !== "disable" || settings.shar
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("OPENCODE_")) delete process.env[key]
 }
+// Keep autonomous local-model tools stable across build-channel defaults.
+process.env.OPENCODE_FLAGS = "-full_codemode,-home_memory"
 process.env.OPENCODE_TEST_HOME = join(root, "home")
 process.env.XDG_DATA_HOME = join(root, "data")
 process.env.XDG_CONFIG_HOME = join(root, "config")
