@@ -354,6 +354,80 @@ class DispatcherTests(unittest.TestCase):
         self.assertIn('Missing replay', state['hazard'])
         self.assertEqual(state['cursor'], 0)
 
+    def background_task(self):
+        self.submit()
+        self.api.finish(terminal=None)
+        self.api.append('ses_fixture', 'session.tool.input.started', assistantMessageID='msg_tool', id='call_shell', name='shell')
+        self.api.append('ses_fixture', 'session.tool.success', assistantMessageID='msg_tool', id='call_shell',
+                        metadata={'shellID':'sh_owned','status':'running'}, executed=False)
+        self.api.append('ses_fixture', 'session.execution.succeeded')
+
+    def background_notice(self, shell='sh_owned', kind='synthetic'):
+        item = {'type':kind,'delivery':'steer','payload':{'metadata':{
+            'source':'shell','jobID':shell,'shellID':shell,'state':'completed'}}}
+        self.api.append('ses_fixture','session.inbox.enqueued',inboxID='msg_background',item=item)
+        self.api.sessions['ses_fixture']['inbox']['msg_background'] = item
+
+    def test_owned_background_job_keeps_task_open_until_its_result(self):
+        self.background_task()
+        status = self.dispatcher.reconcile('doc-1')
+        self.assertEqual(status['state'],'running')
+        self.assertIsNone(status['hazard'])
+        self.background_notice()
+        self.api.finish()
+        status = self.dispatcher.verify('doc-1',self.commit())
+        self.assertEqual(status['state'],'verified',status)
+        self.assertEqual(len(self.api.posts),1)
+
+    def test_background_notification_after_mechanical_hold_is_observed_without_resend(self):
+        self.background_task()
+        self.dispatcher.reconcile('doc-1')
+        self.background_notice()
+        self.api.finish()
+        status = self.dispatcher.reconcile('doc-1')
+        self.assertEqual(status['state'],'completed',status)
+        self.assertEqual(self.dispatcher.reconcile('doc-1')['state'],'completed')
+        self.assertEqual(len(self.api.posts),1)
+
+    def test_background_wake_requires_the_actual_shell_tool_identity(self):
+        self.submit()
+        self.api.finish()
+        self.background_notice()
+        self.api.finish()
+        status = self.dispatcher.reconcile('doc-1')
+        self.assertEqual(status['state'],'uncertain')
+        self.assertIn('restarted',status['hazard'])
+
+    def test_background_wake_rejects_unknown_job_and_foreign_user_input(self):
+        self.background_task()
+        self.background_notice(shell='sh_foreign')
+        self.api.finish()
+        self.assertEqual(self.dispatcher.reconcile('doc-1')['state'],'uncertain')
+
+    def test_user_input_cannot_pose_as_a_native_background_notification(self):
+        self.background_task()
+        self.background_notice(kind='user')
+        self.api.finish()
+        self.assertEqual(self.dispatcher.reconcile('doc-1')['state'],'uncertain')
+
+    def test_failed_background_continuation_remains_held(self):
+        self.background_task()
+        self.background_notice()
+        self.api.finish(terminal='failed')
+        self.assertEqual(self.dispatcher.reconcile('doc-1')['state'],'uncertain')
+
+    def test_background_prefix_changes_do_not_clear_a_restart_hold(self):
+        self.background_task()
+        self.dispatcher.reconcile('doc-1')
+        for event in self.api.sessions['ses_fixture']['events']:
+            if event['type']=='session.tool.success':
+                event['data']['metadata']['shellID']='sh_rewritten'
+        self.background_notice()
+        self.api.finish()
+        status=self.dispatcher.reconcile('doc-1')
+        self.assertEqual(status['state'],'uncertain')
+        self.assertIsNotNone(status['issue'])
+
     def test_terminal_success_is_not_git_proof(self):
         self.submit()
         self.api.finish()

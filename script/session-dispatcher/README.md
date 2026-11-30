@@ -192,6 +192,15 @@ supplied full SHA, exactly one parent equal to the approved base, a nonempty dif
 within allowed files, and the exact `OpenCode-Task: docs-001` trailer. The prompt
 asks for that single normal commit. Result JSON includes state, base/commit/tree,
 changed paths, and optionally the patch. Retrieval checks for subsequent drift.
+A task's own background shell result can wake another native execution. The
+observer attributes it only when the retained, hash-checked journal binds a
+successful shell tool's running job ID to a synthetic shell-result inbox item
+and its actual delivery. Pending jobs keep the assignment open. Foreign input,
+unmatched jobs, failed executions and changed history retain their holds.
+The queue rechecks a clean late commit only for the two mechanical
+observation/verification holds; it never resends the assignment or retries
+fork/configuration, learning, or semantic review effects.
+
 This verifies **Git scope/provenance**, not semantic correctness, test success,
 absence of non-Git effects, or exactly-once tool execution. Review before any
 integration; this tool never merges.

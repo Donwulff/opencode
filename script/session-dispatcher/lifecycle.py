@@ -184,6 +184,29 @@ class Lifecycle:
                     "fork inbox contains unexpected input")
         return pending, marker["seq"]
 
+    def retry_observation_locked(self, task_id):
+        """Retry deterministic observation/Git checks, never execution or a mutation."""
+        unit, task = self.unit(task_id), self.d.task(task_id)
+        if (unit["stage"] != "needs_review" or unit["fork_id"] or unit["child_id"]
+                or task["verification"] or unit["detail"].get("inference_deferral")
+                or task["terminal"] in ("failed", "interrupted")
+                or task["hazard"] not in (None, "Execution restarted; repeated effects require review")
+                or unit["detail"].get("issue") not in (
+                    "Verify requires a clean worktree at the supplied commit",
+                    "Task execution needs review; no learning started")):
+            return False
+        status = self.d.reconcile(task_id)
+        if status["state"] != "completed" or status["hazard"] or status["issue"]:
+            return False
+        local = identity(task["worktree"])
+        if local["status"]:
+            return False
+        status = self.d.verify(task_id, local["head"])
+        require(status["state"] == "verified", "Task result is not verified")
+        self.save(task_id, "await_gpu", task_commit=status["verification"]["commit"],
+                  waiting_since=now(), recovered_observation=unit["detail"]["issue"], issue=None)
+        return True
+
     def advance(self, task_id, gpu_available=False):
         # A second watcher may inspect status, but must not account/commit a unit concurrently.
         with self.d.path.open("rb") as lock:
@@ -209,7 +232,7 @@ class Lifecycle:
         if unit["stage"] == "task":
             status = self.d.reconcile(task_id)
             if status["state"] not in ("completed", "verified"):
-                if status["hazard"] or status["terminal"]:
+                if status["hazard"] or status["terminal"] and status["state"] != "running":
                     return self.save(task_id, "needs_review", issue="Task execution needs review; no learning started")
                 return unit
             status = self.d.verify(task_id, identity(task["worktree"])["head"])

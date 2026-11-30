@@ -34,6 +34,22 @@ class BatchTests(unittest.TestCase):
     def enqueue(self, task='doc-1', worker='worker'):
         return self.batch.enqueue(task, worker, 'Change pending to verified.', ['README.md'], self.policy)
 
+    def test_tick_recovers_a_clean_late_commit_without_repeating_the_assignment(self):
+        self.policy['enabled']=False
+        self.enqueue()
+        self.batch.tick(self.at)
+        (self.repo/'README.md').write_text('Task status: verified.\n')
+        self.api.finish()
+        self.batch.tick(self.at)
+        row=self.dispatcher.db.execute("SELECT state FROM queued WHERE task_id='doc-1'").fetchone()
+        self.assertEqual(row[0],'blocked')
+        self.commit()
+        self.batch.tick(self.at)
+        row=self.dispatcher.db.execute("SELECT state FROM queued WHERE task_id='doc-1'").fetchone()
+        self.assertEqual(row[0],'ready')
+        self.assertEqual(self.dispatcher.task('doc-1')['state'],'verified')
+        self.assertEqual(len(self.api.posts),1)
+
     def second(self):
         repo = self.root / 'second'
         self.git('worktree', 'add', '-b', 'second', str(repo))

@@ -425,6 +425,18 @@ class Batch:
                         recovery.advance_locked(row[0], at=at)
                     except (DispatchError, OSError, ValueError, KeyError, TypeError) as error:
                         self.save(row[0], 'blocked', str(error))
+            # A native background result can finish a task after an earlier idle
+            # snapshot. Recheck only mechanical observation holds, never resend work.
+            for row in self.d.db.execute("""SELECT q.task_id FROM queued q JOIN unit u ON u.task_id=q.task_id
+                    WHERE q.state='blocked' AND u.stage='needs_review' AND u.fork_id IS NULL
+                    AND u.child_id IS NULL AND q.issue IN (?,?)""", (
+                        "Verify requires a clean worktree at the supplied commit",
+                        "Task execution needs review; no learning started")).fetchall():
+                try:
+                    if self.life.retry_observation_locked(row[0]):
+                        self.save(row[0], "active", None)
+                except (DispatchError, OSError, ValueError, KeyError, TypeError):
+                    pass  # Preserve the hold; missing/drifted evidence is never approval.
             # Recover observation only. A claimed assignment with no durable task intent stays held.
             for row in self.d.db.execute("SELECT * FROM queued WHERE state='active' ORDER BY created,task_id").fetchall():
                 task_id, spec = row["task_id"], json.loads(row["spec"])

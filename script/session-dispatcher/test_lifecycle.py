@@ -97,6 +97,31 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(unit['stage'], 'learning', unit)
         return unit
 
+    def test_clean_late_commit_recovers_only_mechanical_observation_hold(self):
+        self.policy['enabled']=False
+        self.submit()
+        (self.repo/'README.md').write_text('Task status: verified.\n')
+        self.api.finish()
+        held=self.life.advance('doc-1')
+        self.assertEqual(held['stage'],'needs_review')
+        self.assertFalse(self.life.retry_observation_locked('doc-1'))
+        self.commit()
+        self.assertTrue(self.life.retry_observation_locked('doc-1'))
+        ready=self.life.advance('doc-1')
+        self.assertEqual(ready['stage'],'ready',ready)
+        self.assertIn('clean worktree',ready['detail']['recovered_observation'])
+        self.assertEqual(len(self.api.posts),1)
+
+    def test_semantic_or_partial_learning_holds_are_never_retried(self):
+        self.submit()
+        self.commit()
+        self.api.finish()
+        self.life.save('doc-1','needs_review',issue='Evidence manifest hash mismatch')
+        self.assertFalse(self.life.retry_observation_locked('doc-1'))
+        self.life.save('doc-1','needs_review',issue='Verify requires a clean worktree at the supplied commit')
+        self.dispatcher.db.execute("UPDATE unit SET fork_id='ses_other' WHERE task_id='doc-1'")
+        self.assertFalse(self.life.retry_observation_locked('doc-1'))
+
     def test_task_verification_does_not_release_worktree(self):
         self.completed()
         with self.assertRaisesRegex(DispatchError, 'reserves'):

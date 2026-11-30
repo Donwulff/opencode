@@ -505,6 +505,69 @@ class Dispatcher:
                         (task_id, event_id, category, json.loads(task["payload"])["metadata"].get("template_hash", "legacy")))
             self.update(task_id, **fields)
 
+    def background_completion(self, task, client):
+        """Attribute native shell-result wakes without accepting an arbitrary restart.
+
+        Replay only: each byte must match the already observed journal. Tool prose
+        and the result's XML body confer no authority. Match the native shell tool
+        identity/metadata, synthetic inbox identity and its actual delivery instead.
+        """
+        registration = json.loads(task["registry"])
+        tools, jobs, notices = {}, {}, {}
+        runs, awaiting_notice, terminal, marker = 0, False, None, None
+        for event in client.events(task["session_id"], registration["cursor"]):
+            if event.get("type") == "log.synced":
+                marker = event.get("seq")
+                continue
+            seq = event["durable"]["seq"]
+            observed = self.db.execute("SELECT hash FROM observed WHERE task_id=? AND seq=?", (task["id"],seq)).fetchone()
+            require(observed and observed[0] == digest(event), "Background history changed; reconcile again")
+            kind, data = event["type"], event["data"]
+            key = (data.get("assistantMessageID"), data.get("id"))
+            if kind in ("session.moved", "session.model.selected", "session.agent.selected"):
+                return None
+            if kind == "session.tool.input.started":
+                if awaiting_notice:
+                    return None
+                tools[key] = data.get("name")
+            elif kind == "session.tool.success" and tools.get(key) == "shell":
+                meta = data.get("metadata", {})
+                if meta.get("status") == "running" and isinstance(meta.get("shellID"), str):
+                    if meta["shellID"] in jobs:
+                        return None
+                    jobs[meta["shellID"]] = False
+            elif kind == "session.inbox.enqueued" and data["inboxID"] != task["message_id"]:
+                item = data.get("item", {})
+                meta = item.get("payload", {}).get("metadata", {})
+                shell = meta.get("shellID")
+                if (item.get("type") != "synthetic" or item.get("delivery") != "steer"
+                        or meta.get("source") != "shell" or not isinstance(shell,str)
+                        or meta.get("jobID",shell) != shell
+                        or meta.get("state") not in ("completed", "failed", "cancelled")):
+                    return None
+                notices[data["inboxID"]] = shell
+            elif kind == "session.execution.started":
+                runs += 1
+                if runs > 1 and (not notices or awaiting_notice):
+                    return None
+                awaiting_notice = runs > 1
+                terminal = None
+            elif kind == "session.inbox.delivered" and data["inboxID"] != task["message_id"]:
+                shell = notices.pop(data["inboxID"], None)
+                if shell not in jobs or jobs[shell]:
+                    return None
+                jobs[shell] = True
+                awaiting_notice = False
+            elif kind == "session.inbox.cancelled":
+                return None
+            elif kind.startswith("session.execution.") and kind != "session.execution.started":
+                if kind != "session.execution.succeeded" or awaiting_notice:
+                    return None
+                terminal = "succeeded"
+        require(marker == task["cursor"], "Background history advanced; reconcile again")
+        return {"pending": any(not done for done in jobs.values()) or bool(notices),
+                "continued": runs > 1, "terminal": terminal}
+
     def reconcile(self, task_id):
         task = self.task(task_id)
         if task["state"] in ("verified", "accounted"):
@@ -533,6 +596,15 @@ class Dispatcher:
                 self.update(task_id, state="uncertain", hazard="Missing replay watermark/events; effects unknown")
                 return self.status(task_id)
             idle = client.idle(registration["session_id"])
+            if task["delivered"] and (task["terminal"] or task["hazard"] == "Execution restarted; repeated effects require review"):
+                background = self.background_completion(task, client)
+                if background and (not task["hazard"] or background["continued"]
+                        and task["hazard"] == "Execution restarted; repeated effects require review"):
+                    self.update(task_id, terminal=background["terminal"], hazard=None)
+                    task = self.task(task_id)
+                    if background["pending"]:
+                        self.update(task_id, state="running", issue=None)
+                        return self.status(task_id)
             if task["hazard"]:
                 self.update(task_id, state="uncertain", issue=None)
             elif task["delivered"] and task["terminal"] == "succeeded" and idle:
