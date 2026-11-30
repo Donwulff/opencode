@@ -691,6 +691,13 @@ class AutonomyTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError,'policy changed'):
             run(self.ledger,run_dir=self.root/'policy-run')
 
+    def test_delivery_prompt_pins_the_machine_envelopes(self):
+        prompt=self.auto.prompt(self.item(),'auto-fixture','operator-policy')
+        self.assertIn('"files":{"relative-name"',prompt)
+        self.assertIn('exactly tasks and reason',prompt)
+        self.assertIn('no top-level task field',prompt)
+        self.assertIn('precedence over conflicting format suggestions',prompt)
+
     def test_native_recipe_needs_both_a_profile_and_an_explicit_scope(self):
         value=self.item();value['kind']='ol8-tests'
         self.c['native_profiles']={'ol8-tests':'Only the accepted payload in a new isolated worker.'}
@@ -714,8 +721,13 @@ class AutonomyTests(unittest.TestCase):
         self.api.append(binding['session_id'],'session.execution.failed')
         self.batch.tick(self.at)
         retry={**value,'key':'native-first-with-a-new-name'}
-        with self.assertRaisesRegex(DispatchError,'Native effects in this scope'):self.auto.add(retry,task)
+        with self.assertRaisesRegex(DispatchError,'Native effects in this dependency chain'):self.auto.add(retry,task)
         self.auto.add(self.item('offline-inspection'),'operator-policy')
+        direct={**value,'key':'native-dependent','dependencies':[{'task':task,'when':'integrated'}]}
+        with self.assertRaisesRegex(DispatchError,'dependency chain'):
+            self.auto.add(direct,'operator-policy')
+        same_scope={**value,'key':'native-independent-same-scope'}
+        self.assertTrue(self.auto.add(same_scope,'operator-policy'))
         independent={**value,'key':'native-other-scope','scope':'other'}
         self.auto.add(independent,'operator-policy');self.auto.tick();self.batch.tick(self.at)
         other=self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='native-other-scope'").fetchone()[0]

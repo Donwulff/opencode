@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from dispatch import Dispatcher, DispatchError, encoded
-from integrate import Integration
+from integrate import Integration, archive_record
 from lifecycle import Lifecycle
 import review
 import test_lifecycle as fixtures
@@ -33,6 +33,27 @@ class IntegrationTests(unittest.TestCase):
 
     def target_git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.target), *args], stderr=subprocess.PIPE).decode().strip()
+
+    def test_pins_manifest_preserves_all_byte_and_membership_checks(self):
+        base=self.git('rev-parse','HEAD')
+        task='manifest-1';directory=self.repo/'integration'/task;directory.mkdir(parents=True)
+        (directory/'README.md').write_text('Selected evidence.\n')
+        pins={'README.md':hashlib.sha256((directory/'README.md').read_bytes()).hexdigest()}
+        def committed(envelope):
+            (directory/'artifact-sha256.json').write_text(json.dumps(envelope))
+            self.git('add','integration')
+            self.git('commit','-m','Manifest fixture')
+            return self.git('rev-parse','HEAD')
+        tip=committed({'task':task,'written_last':True,'pins':pins})
+        self.assertEqual(len(archive_record(self.repo,task,base,tip,tip,False)[1]),2)
+        for envelope in (
+                {'task':'wrong-owner','written_last':True,'pins':pins},
+                {'task':task,'written_last':False,'pins':pins},
+                {'task':task,'written_last':True,'pins':{'README.md':'0'*64}},
+                {'task':task,'written_last':True,'pins':{}},
+                {'task':task,'written_last':True,'pins':{**pins,'/external/file':'0'*64}}):
+            tip=committed(envelope)
+            with self.assertRaises(DispatchError):archive_record(self.repo,task,base,tip,tip,False)
 
     def enrolled(self):
         return self.gate.enroll('doc-1', self.target, 'gpt-6.1-sol', [], 'Fixture checks passed; no runtime claims.')['id']

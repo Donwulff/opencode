@@ -360,8 +360,9 @@ Prerequisites use existing task IDs and `verified`, `integrated` or `approved`;
 automatic intake never grants approval or treats a committed blocker as technical success.
 References can also resolve through verified dependency receipts, with each file's
 origin commit retained. Planning inputs include completed-output pins, allowed recipe
-names and proposal rejection feedback. Unresolved native effects fence new native
-proposals in that scope while unrelated scopes and offline inspection can continue.
+names and proposal rejection feedback. Unresolved native effects hold their own
+source/dependency chain. Unrelated authorized isolated workers may proceed within
+the same scope; a shared category name does not establish a resource dependency.
 
 Only idle, clean, unreserved existing contexts at the explicit base are reused.
 Unintegrated results keep their exact branch heads for the existing integration gate.
@@ -1085,6 +1086,15 @@ Git preserves the original task and learning ancestry. The target retains its
 existing guidance and the archive receipt grants no qualification or prerequisite
 approval. Uncertain merge effects remain held. Continuous shadow mode accepts
 `max_cases: null` to use the configured admission window and capacity.
+Delivery prompts specify the exact manifest and follow-up schemas before task
+data. The canonical manifest uses a `files` mapping of all committed siblings
+except itself; external artifacts have separate path/byte/hash receipts. The
+historical `{task, written_last: true, pins}` envelope is also accepted only for
+the exact task ID and the same complete membership and byte-hash checks.
+Follow-up intake still requires exactly `tasks` and `reason` at the top level.
+A background continuation observed while it is running remains observable through
+its final terminal event, even after its intermediate terminal was cleared.
+
 Frozen archive format and manifest checks run before shadow admission. An
 unchanged failed check stays held without a new review. `known_correction_anchors`
 identifies exact existing correction records for offline follow-ups. The

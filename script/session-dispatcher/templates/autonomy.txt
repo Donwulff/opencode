@@ -57,4 +57,5 @@ An empty list stops planning until delivery progress or available recipes change
 Use completed_deliveries and proposal_feedback to find frozen outputs and understand
 rejected proposals. Correct an envelope/reference error rather than silently abandoning
 useful work. A held native execution is not permission to propose a synonym-key retry:
-that scope requires review; independent scopes and offline inspection may continue.
+its effects and dependent inputs require review. Unrelated isolated work may continue
+within the same authorized scope; scope names do not establish resource overlap.

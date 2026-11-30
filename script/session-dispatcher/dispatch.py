@@ -596,7 +596,7 @@ class Dispatcher:
                 self.update(task_id, state="uncertain", hazard="Missing replay watermark/events; effects unknown")
                 return self.status(task_id)
             idle = client.idle(registration["session_id"])
-            if task["delivered"] and (task["terminal"] or task["hazard"] == "Execution restarted; repeated effects require review"):
+            if task["delivered"] and (task["terminal"] or task["run_start"] != task["delivery_run"]):
                 background = self.background_completion(task, client)
                 if background and (not task["hazard"] or background["continued"]
                         and task["hazard"] == "Execution restarted; repeated effects require review"):

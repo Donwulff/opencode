@@ -183,8 +183,8 @@ class Autonomy:
                 AND q.state IN ('blocked','continuing')
                 AND (t.hazard IS NOT NULL OR t.issue IS NOT NULL OR q.issue IS NOT NULL)""",
                 (self.c['id'],value['scope'])).fetchall()
-            require(all(self.preflight_only(task) or self.reviewed_native_hold(task) for task in held),
-                    'Native effects in this scope require review before another execution proposal')
+            # A broad category is not an effects dependency. Hold descendants of
+            # the affected task; unrelated isolated workers keep their own gates.
         commits = [self.c['base']]
         if source == 'planner' and self.c.get('managed_worktrees'):
             commits.insert(0, git(self.c['repository'], 'rev-parse', self.c['reuse_ref']).decode().strip())
@@ -203,6 +203,10 @@ class Autonomy:
             queued = self.d.db.execute('SELECT spec FROM queued WHERE task_id=?',(source_id,)).fetchone()
             if queued:
                 pending.extend(edge['task'] for edge in json.loads(queued[0]).get('dependencies',[]))
+        if value['kind'] in self.c.get('native_profiles', {}):
+            require(all(task['id'] not in visited or self.preflight_only(task)
+                        or self.reviewed_native_hold(task) for task in held),
+                    'Native effects in this dependency chain require review before another execution proposal')
         if self.c.get('managed_worktrees'):
             commits.append(git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip())
         origins = {}
@@ -566,8 +570,12 @@ class Autonomy:
                       f'{directory}followups.json. Stage those two files by name and verify the staged '
                       'path list before committing. The dispatcher records their Git object identities.')
         else:
-            output = (f'Delivery output contract. Keep all outputs in {directory} and pin every '
-                      'retained file with artifact-sha256.json.')
+            output = (f'Delivery output contract. Keep all outputs in {directory}. '
+                      'artifact-sha256.json must be {"files":{"relative-name":"64 lowercase hex SHA-256"}} '
+                      'covering every committed sibling except itself, including nested files. '
+                      'Keep durable external pins in a separate receipt with path, bytes and SHA-256. '
+                      'followups.json must contain exactly tasks and reason, with no top-level task field. '
+                      'These machine schemas take precedence over conflicting format suggestions in task data.')
         context = {'base': self.c['base'], 'scope': item['scope'], 'scope_authorization': self.c['scopes'][item['scope']],
                    'recipe': item['kind'], 'objective': item['objective'], 'references': item['references'],
                    'allowed_scopes': self.c['scopes'], 'task': task}

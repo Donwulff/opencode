@@ -43,6 +43,10 @@ def archive_record(repo, task_id, base, task_tip, final_tip, planning):
     require('artifact-sha256.json' in files,'Evidence has no byte manifest')
     pins = json.loads(git(repo,'cat-file','blob',files['artifact-sha256.json']))
     require(isinstance(pins,dict),'Invalid evidence manifest')
+    if 'pins' in pins:
+        require(set(pins)=={'task','written_last','pins'} and pins['task']==task_id
+                and pins['written_last'] is True, 'Invalid pins manifest envelope')
+        pins = pins['pins']
     for key in ('files','record_files','artifacts','sha256'):
         if key in pins:
             pins = pins[key]

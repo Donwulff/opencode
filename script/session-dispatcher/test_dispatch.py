@@ -379,6 +379,21 @@ class DispatcherTests(unittest.TestCase):
         self.assertEqual(status['state'],'verified',status)
         self.assertEqual(len(self.api.posts),1)
 
+    def test_background_completion_is_collected_after_observing_the_resumed_run_midflight(self):
+        self.background_task()
+        self.dispatcher.reconcile('doc-1')
+        self.background_notice()
+        self.api.finish(terminal=None)
+        self.api.sessions['ses_fixture']['active']=True
+        running=self.dispatcher.reconcile('doc-1')
+        self.assertEqual(running['state'],'running',running)
+        self.assertIsNone(running['terminal'])
+        self.assertIsNone(running['hazard'])
+        self.api.append('ses_fixture','session.execution.succeeded')
+        self.api.sessions['ses_fixture']['active']=False
+        self.assertEqual(self.dispatcher.verify('doc-1',self.commit())['state'],'verified')
+        self.assertEqual(len(self.api.posts),1)
+
     def test_background_notification_after_mechanical_hold_is_observed_without_resend(self):
         self.background_task()
         self.dispatcher.reconcile('doc-1')
