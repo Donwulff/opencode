@@ -39,7 +39,9 @@ patches there rather than changing authoritative findings/source elsewhere. Use 
 scoped commit with OpenCode-Task: TASK_ID. Do not run /learn; the dispatcher forks it.
 
 Reuse existing runners and verifiers. Deliver the files specified by the output
-contract at the top of this assignment.
+contract at the top of this assignment. Retain necessary inputs and selected raw
+evidence once. Reproducible extraction/build trees remain scratch while useful;
+do not make every generated file a required long-term evidence dependency.
 
 Always deliver followups.json, even when no useful work remains:
 {"tasks": [], "reason": "Concrete result and why no further useful task is needed"}
