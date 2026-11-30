@@ -188,6 +188,13 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.db.execute("SELECT state FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0],
                          'queued')
 
+    def test_rejected_seed_is_visible_while_independent_seed_proceeds(self):
+        self.c['seeds'] = [dict(self.item('bad-seed'),scope='unknown'),self.item('useful-seed')]
+        result = self.auto.tick()
+        self.assertEqual(result['seed_issues'],[{'key':'bad-seed','issue':'Unapproved scope/recipe'}])
+        self.assertEqual(self.dispatcher.db.execute("SELECT state FROM autonomy_item WHERE key='useful-seed'").fetchone()[0],
+                         'queued')
+
     def test_approved_anchor_admits_only_the_operator_offline_review_recipe(self):
         scope = 'defensive-known-corrections'
         anchor = 'integration/existing-correction/README.md'

@@ -599,11 +599,14 @@ class Autonomy:
             try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError: raise DispatchError('Another autonomy writer owns this policy') from None
             self.shadow_issue = None
+            self.seed_issues = []
             self.shadow_pending = False
             self.archives = []
             result = self._tick()
             if self.shadow_issue:
                 result['shadow_issue'] = self.shadow_issue
+            if self.seed_issues:
+                result['seed_issues'] = self.seed_issues
             if self.shadow_pending:
                 result['shadow_pending'] = True
             if self.archives:
@@ -740,6 +743,7 @@ class Autonomy:
             try: self.add(value, 'operator-policy')
             except DispatchError as error:
                 if 'already names a different' in str(error): raise
+                self.seed_issues.append({'key':value['key'],'issue':str(error)[:300]})
         if self.c.get('shadow_policy'):
             try:
                 self.tick_shadow(snapshot, at)
