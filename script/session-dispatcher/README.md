@@ -1099,6 +1099,14 @@ Frozen archive format and manifest checks run before shadow admission. An
 unchanged failed check stays held without a new review. `known_correction_anchors`
 identifies exact existing correction records for offline follow-ups. The
 observer uses the approved offline recipe for those follow-ups.
+`correction_receipt_scopes` may name authorized native regression scopes whose
+failed `profile_verdicts` can supply further offline anchors. Only verified,
+ready deliveries from this policy, integrated into the target with unchanged
+result bytes and matching task/scope/recipe fields qualify. This permits bounded
+source or harness correction of an observed fixed-side failure, not new fault
+cases, discovery or native execution. Effective anchors are supplied to workers
+and wake the planner when integration makes one available. Propose the next
+addressable dependency frontier; work keys cannot name future task IDs.
 An idle advisory session with an empty, reconciled journal and a clean frozen
 checkout releases its inference reservation. The case remains held for review,
 and its frozen inputs and session history are preserved.

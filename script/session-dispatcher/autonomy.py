@@ -76,6 +76,10 @@ def policy(path):
     anchors = c.get('known_correction_anchors',[])
     require(isinstance(anchors,list) and all(isinstance(a,str) and a.startswith('integration/')
             and '..' not in PurePosixPath(a).parts for a in anchors),'Invalid authorized correction anchors')
+    receipt_scopes = c.get('correction_receipt_scopes', [])
+    require(isinstance(receipt_scopes,list) and set(receipt_scopes)<=set(c.get('native_scopes',[]))
+            and (not receipt_scopes or c.get('managed_worktrees') and c.get('reuse_ref')),
+            'Correction receipt scopes require authorized native scopes and an integration target')
     excluded = c.get('excluded_work', {})
     require(isinstance(excluded, dict) and all(isinstance(reason, str) and reason.strip() for reason in excluded.values()),
             'Excluded work requires an operator reason')
@@ -151,12 +155,55 @@ class Autonomy:
         self.d.db.execute('UPDATE autonomy_item SET state=?,detail=?,task_id=coalesce(?,task_id),updated=? WHERE policy=? AND key=?',
                           (state, encoded(detail), task, now(), self.c['id'], key))
 
+    def correction_anchors(self):
+        anchors = set(self.c.get('known_correction_anchors', []))
+        scopes = self.c.get('correction_receipt_scopes', [])
+        if not scopes:
+            return sorted(anchors)
+        repo = self.c['repository']
+        target = git(repo, 'rev-parse', self.c['reuse_ref']+'^{commit}').decode().strip()
+        ancestors = set(git(repo, 'rev-list', target).decode().splitlines())
+        common = git(repo,'rev-parse','--path-format=absolute','--git-common-dir').decode().strip()
+        rows = self.d.db.execute('''SELECT a.task_id,a.payload,u.detail,t.registry,t.verification
+            FROM autonomy_item a JOIN unit u ON u.task_id=a.task_id JOIN task t ON t.id=a.task_id
+            WHERE a.policy=? AND u.stage='ready' AND t.state='verified' ''',(self.c['id'],))
+        for row in rows:
+            assignment = json.loads(row['payload'])
+            if (assignment['scope'] not in scopes
+                    or assignment['kind'] not in self.c.get('native_profiles', {})):
+                continue
+            detail,reg,proof = (json.loads(row[key]) for key in ('detail','registry','verification'))
+            if detail['final_commit'] not in ancestors or reg['common'] != common:
+                continue
+            path = 'integration/'+row['task_id']+'/results.json'
+            raw = subprocess.run(['git','-C',repo,'show',proof['commit']+':'+path],capture_output=True)
+            if raw.returncode:
+                continue
+            try:
+                result = json.loads(raw.stdout)
+            except (ValueError,TypeError):
+                continue
+            if (not isinstance(result,dict) or result.get('task')!=row['task_id']
+                    or result.get('scope')!=assignment['scope']
+                    or result.get('recipe')!=assignment['kind']):
+                continue
+            profiles = result.get('profile_verdicts')
+            current = subprocess.run(['git','-C',repo,'show',target+':'+path],capture_output=True)
+            if current.returncode or current.stdout != raw.stdout:
+                continue
+            if isinstance(profiles,dict) and any(isinstance(v,dict) and v.get('verdict')=='FAIL'
+                                                 for v in profiles.values()):
+                # Anchor the actual reviewed failure receipt, never a moving checkout
+                # or a model's arbitrary proposal. Authority remains offline only.
+                anchors.add(path)
+        return sorted(anchors)
+
     def add(self, value, source):
         value = proposal(value, self.c)
         excluded = self.c.get('excluded_work', {}).get(value['key'])
         require(not excluded, 'Work outside this policy: ' + (excluded or ''))
         if source!='operator-policy' and value['scope'] in self.c.get('operator_seed_scopes', []):
-            anchors = set(value['references']) & set(self.c.get('known_correction_anchors',[]))
+            anchors = set(value['references']) & set(self.correction_anchors())
             require(value['scope']=='defensive-known-corrections' and value['kind']=='offline' and anchors,
                     'This scope requires a pinned operator seed or an approved offline correction anchor')
             value = {**value,'objective':('Continue the exact existing defensive correction pinned by the approved '
@@ -579,6 +626,7 @@ class Autonomy:
         context = {'base': self.c['base'], 'scope': item['scope'], 'scope_authorization': self.c['scopes'][item['scope']],
                    'recipe': item['kind'], 'objective': item['objective'], 'references': item['references'],
                    'allowed_scopes': self.c['scopes'], 'task': task}
+        context['known_correction_anchors'] = self.correction_anchors()
         context['known_work'] = [dict(r) for r in self.d.db.execute('SELECT key,state,task_id FROM autonomy_item WHERE policy=?', (self.c['id'],))]
         row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',(self.c['id'],item['key'])).fetchone()
         context['reference_origins'] = json.loads(row[0]).get('reference_origins',{}) if row else {}
@@ -790,7 +838,7 @@ class Autonomy:
                           for path in PLANNING_REFERENCES]
                 ancestors = set(git(self.c['repository'], 'rev-list', target).decode().splitlines())
                 integrated = [task for task, commit in progress if commit in ancestors]
-                progress = [progress, integrated, inputs, self.c['scopes']]
+                progress = [progress, integrated, inputs, self.c['scopes'], self.correction_anchors()]
                 if self.c.get('standing_native_profiles'):
                     progress.append({kind:(scopes,self.c['native_profiles'][kind])
                                     for kind,scopes in self.c['standing_native_profiles'].items()})

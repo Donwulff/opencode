@@ -215,10 +215,39 @@ class AutonomyTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError,'pinned operator seed'):
             self.auto.add({**item,'key':'unanchored','references':['README.md']},'planner')
 
-    def finish(self, task, followups=None):
+    def test_failed_native_receipt_becomes_offline_anchor_only_after_integration(self):
+        scope = 'defensive-known-corrections'
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/release-target',
+                      correction_receipt_scopes=['tests'],native_profiles={'retained-regression':'Retained fixed-side suite only'},
+                      native_scopes=['tests'],operator_seed_scopes=[scope])
+        self.c['scopes'][scope] = 'Offline correction of an observed fixed-side failure'
+        self.git('branch','release-target')
+        self.auto.add({**self.item(), 'kind':'retained-regression'},'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        task = self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        results = {'task':task,'scope':'tests','recipe':'retained-regression',
+                   'profile_verdicts':{'fixed':{'verdict':'FAIL'}}}
+        _,tip = self.finish(task,results=results)
+        anchor = 'integration/'+task+'/results.json'
+        self.assertNotIn(anchor,self.auto.correction_anchors())
+        self.git('branch','-f','release-target',tip)
+        self.assertIn(anchor,self.auto.correction_anchors())
+        item = {**self.item('observed-correction'),'kind':'offline','scope':scope,'references':[anchor]}
+        self.assertTrue(self.auto.add(item,'planner'))
+        payload = json.loads(self.dispatcher.db.execute("SELECT payload FROM autonomy_item WHERE key=?",(item['key'],)).fetchone()[0])
+        self.assertIn('No vulnerability discovery',payload['objective'])
+        with self.assertRaisesRegex(DispatchError,'pinned operator seed'):
+            self.auto.add({**item,'key':'native-not-authorized','kind':'fixture'},'planner')
+        self.c['correction_receipt_scopes'] = []
+        self.assertNotIn(anchor,self.auto.correction_anchors())
+
+    def finish(self, task, followups=None, results=None):
         row=self.dispatcher.task(task);reg=json.loads(row['registry']);tree=Path(reg['worktree'])
         record=tree/'integration'/task;record.mkdir(parents=True)
         (record/'README.md').write_text('Fixture implementation complete.\n')
+        if results is not None:
+            (record/'results.json').write_text(json.dumps(results))
         (record/'followups.json').write_text(json.dumps({'tasks':followups or [],'reason':'Exact remaining fixture gap.'}))
         subprocess.run(['git','-C',str(tree),'add','integration'],check=True,capture_output=True)
         subprocess.run(['git','-C',str(tree),'commit','-m','Fixture result','-m','OpenCode-Task: '+task],check=True,capture_output=True)

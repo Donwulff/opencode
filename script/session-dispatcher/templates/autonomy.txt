@@ -52,6 +52,10 @@ ID; kind is offline, fixture, or an explicitly authorized profile recipe; object
 gap and expected deliverable; references names existing paths in the frozen base
 or this task's verified parent delivery;
 dependencies lists existing {"task": "EXISTING_TASK", "when": "verified|integrated|approved"}.
+Propose only the next addressable frontier of each dependency chain. A work key
+is not a task ID: build and qualification successors must be proposed by their
+actual prerequisite delivery after its exact inputs exist. For offline known-correction
+work, include an exact known_correction_anchors path from the supplied context.
 Propose at most eight worthwhile tasks. Do not approve prerequisites, invent future
 IDs, repeat the current/completed gap, propose your own /learn or shadow-review task,
 or invent native permissions beyond the fixed profile policy. Use a standing native recipe
