@@ -70,7 +70,7 @@ class Lifecycle:
         client = self.d.client_factory(registration["connection"])
         local = self.d.check_binding(registration, client)
         require(client.idle(task["session_id"]), "Original task session is no longer idle")
-        client.viewed_suffix(task["session_id"], task["cursor"])
+        client.viewed_suffix(task["session_id"], task["cursor"], allow_usage=True)
         require(not local["status"], "Worktree is dirty")
         return client, local
 
@@ -187,6 +187,15 @@ class Lifecycle:
     def retry_observation_locked(self, task_id):
         """Retry deterministic observation/Git checks, never execution or a mutation."""
         unit, task = self.unit(task_id), self.d.task(task_id)
+        if (unit["stage"] == "needs_review" and not unit["fork_id"] and not unit["child_id"]
+                and unit["detail"].get("issue") == "Original session advanced after verification"
+                and task["state"] == "verified" and task["verification"]):
+            client, local = self.clean(task)
+            require(local["head"] == unit["detail"].get("task_commit")
+                    == json.loads(task["verification"])["commit"], "Task HEAD drift")
+            self.save(task_id, "await_gpu", issue=None,
+                      recovered_observation=unit["detail"]["issue"])
+            return True
         if (unit["stage"] != "needs_review" or unit["fork_id"] or unit["child_id"]
                 or task["verification"] or unit["detail"].get("inference_deferral")
                 or task["terminal"] in ("failed", "interrupted")
@@ -324,7 +333,7 @@ class Lifecycle:
             # Check the original without requiring clean status: only scoped learning edits may remain.
             self.d.check_binding(registration, client)
             require(client.idle(task["session_id"]), "Original session changed while learning")
-            client.viewed_suffix(task["session_id"], task["cursor"])
+            client.viewed_suffix(task["session_id"], task["cursor"], allow_usage=True)
             local = self.d.check_binding(json.loads(child["registry"]), client)
             require(local["head"] == unit["detail"]["task_commit"], "Learning agent changed HEAD")
             require(not git(task["worktree"], "diff", "--cached", "--name-only"), "Learning agent staged changes")
@@ -380,7 +389,7 @@ class Lifecycle:
         return {"task": self.d.status(task_id), "learning": unit,
                 "learning_task": self.d.status(unit["child_id"]) if unit["child_id"] else None, "feedback": feedback,
                 "human_integration_approval_required": True,
-                "post_verification_views": client.viewed_suffix(task["session_id"], task["cursor"])}
+                "post_verification_views": client.viewed_suffix(task["session_id"], task["cursor"], allow_usage=True)}
 
 
 def main():

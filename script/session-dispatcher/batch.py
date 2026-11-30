@@ -429,9 +429,10 @@ class Batch:
             # snapshot. Recheck only mechanical observation holds, never resend work.
             for row in self.d.db.execute("""SELECT q.task_id FROM queued q JOIN unit u ON u.task_id=q.task_id
                     WHERE q.state='blocked' AND u.stage='needs_review' AND u.fork_id IS NULL
-                    AND u.child_id IS NULL AND q.issue IN (?,?)""", (
+                    AND u.child_id IS NULL AND q.issue IN (?,?,?)""", (
                         "Verify requires a clean worktree at the supplied commit",
-                        "Task execution needs review; no learning started")).fetchall():
+                        "Task execution needs review; no learning started",
+                        "Original session advanced after verification")).fetchall():
                 try:
                     if self.life.retry_observation_locked(row[0]):
                         self.save(row[0], "active", None)

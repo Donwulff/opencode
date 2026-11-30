@@ -122,6 +122,28 @@ class LifecycleTests(unittest.TestCase):
         self.dispatcher.db.execute("UPDATE unit SET fork_id='ses_other' WHERE task_id='doc-1'")
         self.assertFalse(self.life.retry_observation_locked('doc-1'))
 
+    def test_delayed_usage_releases_only_a_verified_unchanged_prefork_hold(self):
+        self.completed()
+        original=self.git('rev-parse','HEAD')
+        self.api.append('ses_fixture','session.usage.recorded',source='compaction',cost=0,tokens={'input':123})
+        self.life.save('doc-1','needs_review',issue='Original session advanced after verification')
+        self.assertTrue(self.life.retry_observation_locked('doc-1'))
+        child=self.life.advance('doc-1',True)
+        self.assertEqual(child['stage'],'learning',child)
+        self.api.finish(child['fork_id'])
+        self.assertEqual(self.life.advance('doc-1')['stage'],'ready')
+        self.assertEqual(self.life.result('doc-1')['task']['verification']['commit'],original)
+        self.assertEqual(sum(sid=='ses_fixture' for sid,_ in self.api.posts),1)
+
+    def test_foreign_input_does_not_release_a_verified_prefork_hold(self):
+        self.completed()
+        self.api.append('ses_fixture','session.inbox.enqueued',inboxID='msg_foreign',item={'type':'user'})
+        self.life.save('doc-1','needs_review',issue='Original session advanced after verification')
+        with self.assertRaisesRegex(DispatchError,'advanced after verification'):
+            self.life.retry_observation_locked('doc-1')
+        self.assertEqual(self.life.unit('doc-1')['stage'],'needs_review')
+        self.assertEqual(self.api.forks,0)
+
     def test_task_verification_does_not_release_worktree(self):
         self.completed()
         with self.assertRaisesRegex(DispatchError, 'reserves'):

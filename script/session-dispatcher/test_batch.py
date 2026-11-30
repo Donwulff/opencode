@@ -50,6 +50,19 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.task('doc-1')['state'],'verified')
         self.assertEqual(len(self.api.posts),1)
 
+    def test_tick_recovers_a_verified_usage_only_hold_without_resubmitting(self):
+        self.enqueue();self.batch.tick(self.at)
+        self.configure(state='paused')
+        self.commit();self.api.finish();self.batch.tick(self.at)
+        self.assertEqual(self.batch.life.unit('doc-1')['stage'],'await_gpu')
+        self.api.append('ses_fixture','session.usage.recorded',source='compaction',cost=0,tokens={'input':123})
+        self.batch.life.save('doc-1','needs_review',issue='Original session advanced after verification')
+        self.batch.save('doc-1','blocked','Original session advanced after verification')
+        self.batch.tick(self.at)
+        self.assertEqual(self.batch.life.unit('doc-1')['stage'],'await_gpu')
+        self.assertEqual(self.dispatcher.db.execute("SELECT state FROM queued WHERE task_id='doc-1'").fetchone()[0],'active')
+        self.assertEqual(len(self.api.posts),1)
+
     def second(self):
         repo = self.root / 'second'
         self.git('worktree', 'add', '-b', 'second', str(repo))
