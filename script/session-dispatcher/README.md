@@ -378,7 +378,10 @@ escalation when a routine report lists material issues or escalation flags.
 
 `native_operator_seeds_only: true` reserves native recipes for operator seeds
 unless `standing_native_profiles` binds a reusable recipe to its approved scopes.
-Automatic native follow-ups pin an integrated prerequisite. A legacy effects
+Automatic native follow-ups pin their own parent delivery as an integrated
+prerequisite, or retain its explicit approval gate. Intake upgrades a proposed
+`verified` parent edge to `integrated` and adds a missing parent edge. The
+original proposal remains frozen in the delivery. A legacy effects
 hold can be accounted for with `reviewed_native_holds`, which pins an integrated
 review, the frozen checkout, and the exact settled native event history. Its
 delivery and worktree receipts retain their own status.

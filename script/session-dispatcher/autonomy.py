@@ -279,6 +279,14 @@ class Autonomy:
                             and isinstance(body['reason'], str), 'Invalid follow-up envelope')
                     for value in body['tasks']:
                         try:
+                            value = proposal(value, self.c)
+                            if value['kind'] in self.c.get('native_profiles', {}):
+                                edges = [{**edge, 'when':'integrated'}
+                                         if edge['task']==task and edge['when']=='verified' else edge
+                                         for edge in value['dependencies']]
+                                if not any(edge['task']==task for edge in edges):
+                                    edges.append({'task':task,'when':'integrated'})
+                                value = {**value,'dependencies':edges}
                             if self.add(value, task): detail['accepted'].append(value['key'])
                         except (DispatchError, KeyError, TypeError, ValueError) as error:
                             detail['rejected'].append(str(error)[:300])

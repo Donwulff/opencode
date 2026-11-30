@@ -399,6 +399,30 @@ class AutonomyTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(['git','-C',str(tree),'rev-parse','HEAD'],text=True).strip(),tip)
         self.assertEqual(self.dispatcher.db.execute("SELECT count(*) FROM autonomy_item WHERE json_extract(detail,'$.new_worktree') IS NOT NULL").fetchone()[0],3)
 
+    def test_native_followup_waits_for_its_own_parent_integration(self):
+        self.git('branch','main',self.c['base'])
+        self.c.update(reuse_ref='refs/heads/main', native_profiles={'private-cycle':'Only ordinary isolated transactions'},
+                      native_scopes=['tests'], native_operator_seeds_only=True,
+                      standing_native_profiles={'private-cycle':['tests']})
+        self.auto.add(self.item(),'operator-policy')
+        self.auto.tick(); self.batch.tick(self.at)
+        task = self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        requested = [dict(self.item('next-native'),kind='private-cycle',dependencies=[{'task':task,'when':'verified'}]),
+                     dict(self.item('missing-parent'),kind='private-cycle')]
+        _,tip = self.finish(task,requested)
+        self.auto.tick(); self.batch.tick(self.at)
+        for key in ('next-native','missing-parent'):
+            row = self.dispatcher.db.execute('SELECT payload,task_id FROM autonomy_item WHERE key=?',(key,)).fetchone()
+            self.assertEqual(json.loads(row['payload'])['dependencies'],[{'task':task,'when':'integrated'}])
+            self.assertIsNone(self.dispatcher.db.execute('SELECT 1 FROM task WHERE id=?',(row['task_id'],)).fetchone())
+        frozen = json.loads(self.git('show',tip+':integration/'+task+'/followups.json'))
+        self.assertEqual(frozen['tasks'],requested)
+        self.git('update-ref','refs/heads/main',tip)
+        self.batch.tick(self.at)
+        for key in ('next-native','missing-parent'):
+            followup = self.dispatcher.db.execute('SELECT task_id FROM autonomy_item WHERE key=?',(key,)).fetchone()[0]
+            self.assertEqual(self.dispatcher.task(followup)['state'],'admitted')
+
     def test_duplicate_key_and_restart_do_not_duplicate_dispatch(self):
         self.auto.add(self.item(),'operator-policy');self.auto.tick();self.batch.tick(self.at)
         self.auto.tick();self.batch.tick(self.at)
