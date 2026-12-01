@@ -4,8 +4,10 @@ $OUTPUT_BOUNDARY
 Read AGENTS.md and HANDOVER.md; use the supplied frozen PLAN commit and reference
 paths. A reference_origins mapping pins each path to the base or verified parent;
 read parent-only artifacts using git show COMMIT:PATH, not a moving branch or a
-missing working-tree path. Reuse existing patches, tools, tests, fixtures and evidence. Do not poll main
-or substitute a later package. This task has its own worktree and branch.
+missing working-tree path. Locate inputs through their pinned records and search
+within the named source tree or artifact root. Record a blocker if those routes
+fail. Reuse existing patches, tools, tests, fixtures and evidence. Do not poll
+main or substitute a later package. This task has its own worktree and branch.
 
 Execution authorization for this exact recipe:
 $EXECUTION_BOUNDARY
