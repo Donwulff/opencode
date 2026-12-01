@@ -73,6 +73,26 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.dispatcher.db.execute("SELECT state FROM queued WHERE task_id='doc-1'").fetchone()[0],'active')
         self.assertEqual(len(self.api.posts),1)
 
+    def test_tick_recovers_completed_learning_while_admissions_are_paused(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        self.commit()
+        self.api.finish()
+        self.batch.tick(self.at)
+        unit = self.batch.life.unit('doc-1')
+        self.assertEqual(unit['stage'], 'learning', unit)
+        issue = 'Learning effects/observation uncertain; no resubmission'
+        self.batch.life.save('doc-1', 'needs_review', issue=issue)
+        self.batch.save('doc-1', 'blocked', issue)
+        self.configure(state='paused')
+        self.api.finish(unit['fork_id'])
+        self.batch.tick(self.at)
+        self.assertEqual(self.batch.life.unit('doc-1')['stage'], 'ready')
+        self.assertEqual(self.dispatcher.db.execute(
+            "SELECT state FROM queued WHERE task_id='doc-1'").fetchone()[0], 'ready')
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.forks, 1)
+
     def second(self):
         repo = self.root / 'second'
         self.git('worktree', 'add', '-b', 'second', str(repo))

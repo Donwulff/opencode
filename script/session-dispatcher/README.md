@@ -1094,6 +1094,11 @@ the exact task ID and the same complete membership and byte-hash checks.
 Follow-up intake still requires exactly `tasks` and `reason` at the top level.
 A background continuation observed while it is running remains observable through
 its final terminal event, even after its intermediate terminal was cleared.
+A held learning fork can resume accounting when its retained successful terminal
+arrives or the parent has only a late usage/view suffix. Recovery checks the
+existing child identity, idle sessions and unchanged task commit, then applies
+the normal edit and effect checks. It also runs while admissions are paused.
+Missing outcomes, foreign input and changed task commits retain their holds.
 
 Frozen archive format and manifest checks run before shadow admission. An
 unchanged failed check stays held without a new review. `known_correction_anchors`

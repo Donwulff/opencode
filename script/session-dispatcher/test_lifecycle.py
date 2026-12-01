@@ -135,6 +135,48 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.life.result('doc-1')['task']['verification']['commit'],original)
         self.assertEqual(sum(sid=='ses_fixture' for sid,_ in self.api.posts),1)
 
+    def test_late_learning_terminal_recovers_and_accounts_scoped_edits(self):
+        unit = self.learning()
+        (self.repo / 'AGENTS.md').write_text('Scoped learning proposal.\n')
+        self.life.save('doc-1', 'needs_review',
+                       issue='Learning effects/observation uncertain; no resubmission')
+        self.assertFalse(self.life.retry_observation_locked('doc-1'))
+        self.api.finish(unit['fork_id'])
+        self.assertTrue(self.life.retry_observation_locked('doc-1'))
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'learning')
+        ready = self.life.advance('doc-1')
+        self.assertEqual(ready['stage'], 'ready', ready)
+        self.assertEqual(ready['detail']['learning'], 'completed')
+        self.assertIsNotNone(ready['detail']['learning_commit'])
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.forks, 1)
+
+    def test_verified_usage_only_hold_recovers_existing_learning(self):
+        unit = self.learning()
+        self.api.finish(unit['fork_id'])
+        self.api.append('ses_fixture', 'session.usage.recorded',
+                        source='compaction', cost=0, tokens={'input':123})
+        self.life.save('doc-1', 'needs_review', issue='Original session advanced after verification')
+        self.assertTrue(self.life.retry_observation_locked('doc-1'))
+        ready = self.life.advance('doc-1')
+        self.assertEqual(ready['stage'], 'ready', ready)
+        self.assertEqual(ready['detail']['learning'], 'completed_no_changes')
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.forks, 1)
+
+    def test_learning_observation_recovery_keeps_foreign_input_held(self):
+        unit = self.learning()
+        self.api.finish(unit['fork_id'])
+        self.api.append('ses_fixture', 'session.inbox.enqueued',
+                        inboxID='msg_foreign', item={'type':'user'})
+        self.life.save('doc-1', 'needs_review',
+                       issue='Learning effects/observation uncertain; no resubmission')
+        with self.assertRaisesRegex(DispatchError, 'advanced after verification'):
+            self.life.retry_observation_locked('doc-1')
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'needs_review')
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.forks, 1)
+
     def test_foreign_input_does_not_release_a_verified_prefork_hold(self):
         self.completed()
         self.api.append('ses_fixture','session.inbox.enqueued',inboxID='msg_foreign',item={'type':'user'})
