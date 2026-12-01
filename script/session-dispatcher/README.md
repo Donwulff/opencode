@@ -322,6 +322,11 @@ no-work result can be reused until a delivery finishes, an input integrates,
 or a managed roadmap or standing recipe changes the available work.
 The two additive `autonomy_item`/`autonomy_seen` tables live in the same ledger;
 the existing queue, leases, task proofs, learning and dependencies remain authoritative.
+Planner work records include the current dispatcher queue state, task state,
+unit stage and checkout reservation beside the intake history. An intake item
+can retain `queued` after its dispatcher task becomes ready or deferred. Use
+the dispatcher fields for current ownership and preserve actual effect and
+dependency holds when selecting the next useful step.
 
 The private version-1 policy requires `id`, `root` (existing0700), `database`,
 `repository`, full frozen `base`, `connection`, `model`, `pool`, `service_state`,
@@ -1092,6 +1097,10 @@ except itself; external artifacts have separate path/byte/hash receipts. The
 historical `{task, written_last: true, pins}` envelope is also accepted only for
 the exact task ID and the same complete membership and byte-hash checks.
 Follow-up intake still requires exactly `tasks` and `reason` at the top level.
+Native `results.json` outcomes retain exact `task`, `scope` and `recipe`
+identities and a `profile_verdicts` mapping of gate objects with their verdict
+and evidence. These fields let failed integrated receipts anchor the approved
+offline correction route while preserving each qualification result.
 A background continuation observed while it is running remains observable through
 its final terminal event, even after its intermediate terminal was cleared.
 A held learning fork can resume accounting when its retained successful terminal

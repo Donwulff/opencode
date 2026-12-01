@@ -503,6 +503,41 @@ class AutonomyTests(unittest.TestCase):
         self.assertNotIn('artifact-sha256.json', prompt)
         self.assertIn('artifact-sha256.json', self.auto.prompt(self.item(), 'delivery-1', 'operator-policy'))
 
+    def test_prompt_distinguishes_queued_intake_from_deferred_dispatch(self):
+        self.auto.add(self.item(), 'operator-policy')
+        self.auto.tick()
+        task = self.dispatcher.db.execute(
+            "SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        self.batch.defer_pending(task, 'Superseded by an integrated delivery')
+        before = tuple(self.dispatcher.db.execute(
+            'SELECT * FROM queued WHERE task_id=?', (task,)).fetchone())
+        prompt = self.auto.prompt(self.item(), 'planner-fixture', 'planner')
+        context = json.loads(prompt.split('Operator-policy-bound task data:\n', 1)[1])
+        item = next(item for item in context['known_work'] if item['task_id'] == task)
+        self.assertEqual(item['state'], 'queued')
+        self.assertEqual(item['queue_state'], 'deferred')
+        self.assertFalse(item['worktree_reserved'])
+        self.assertNotIn(task, [item['task_id'] for item in context['current_assignments']])
+        self.assertEqual(tuple(self.dispatcher.db.execute(
+            'SELECT * FROM queued WHERE task_id=?', (task,)).fetchone()), before)
+
+    def test_prompt_preserves_the_live_blocked_assignment(self):
+        self.auto.add(self.item(), 'operator-policy')
+        self.auto.tick()
+        task = self.dispatcher.db.execute(
+            "SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        self.batch.save(task, 'blocked', 'Retain the actual unresolved effects hold')
+        prompt = self.auto.prompt(self.item(), 'planner-fixture', 'planner')
+        context = json.loads(prompt.split('Operator-policy-bound task data:\n', 1)[1])
+        item = next(item for item in context['known_work'] if item['task_id'] == task)
+        self.assertEqual(item['state'], 'queued')
+        self.assertEqual(item['queue_state'], 'blocked')
+        self.assertTrue(item['worktree_reserved'])
+        self.assertIn(task, [item['task_id'] for item in context['current_assignments']])
+        self.assertEqual(self.dispatcher.db.execute(
+            'SELECT state,issue FROM queued WHERE task_id=?', (task,)).fetchone()[1],
+            'Retain the actual unresolved effects hold')
+
     def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
         self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
                               'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},
@@ -745,6 +780,8 @@ class AutonomyTests(unittest.TestCase):
         prompt=self.auto.prompt(value,'auto-fixture','operator-policy')
         self.assertIn('whack-auto-fixture',prompt)
         self.assertNotIn('TASK_ID',prompt)
+        self.assertIn('results.json must include',prompt)
+        self.assertIn('profile_verdicts',prompt)
 
     def test_uncertain_native_scope_cannot_be_retried_under_another_key(self):
         self.c['native_profiles']={'ol8-tests':'Only an accepted payload in a new isolated worker.'}

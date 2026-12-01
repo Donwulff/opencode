@@ -627,10 +627,18 @@ class Autonomy:
                    'recipe': item['kind'], 'objective': item['objective'], 'references': item['references'],
                    'allowed_scopes': self.c['scopes'], 'task': task}
         context['known_correction_anchors'] = self.correction_anchors()
-        context['known_work'] = [dict(r) for r in self.d.db.execute('SELECT key,state,task_id FROM autonomy_item WHERE policy=?', (self.c['id'],))]
+        snapshot = report(self.d.path)
+        assignments = {item['task_id']:item for item in snapshot['tasks']}
+        known_work = []
+        for row in self.d.db.execute('SELECT key,state,task_id FROM autonomy_item WHERE policy=?', (self.c['id'],)):
+            known = dict(row)
+            assignment = assignments.get(known['task_id'], {})
+            known.update({key:assignment.get(key) for key in
+                          ('queue_state','task_state','stage','worktree_reserved')})
+            known_work.append(known)
+        context['known_work'] = known_work
         row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',(self.c['id'],item['key'])).fetchone()
         context['reference_origins'] = json.loads(row[0]).get('reference_origins',{}) if row else {}
-        snapshot = report(self.d.path)
         if source not in ('planner','operator-policy'):
             context['parent_delivery'] = next((r for r in snapshot['ready_receipts'] if r['task_id']==source), None)
         boundary = self.c.get('native_profiles', {}).get(item['kind'], 'OFFLINE ONLY: no container/socket/network/native execution or package/source/environment changes. fixture permits host-only tests after confirming all external/native effects are mocked.')

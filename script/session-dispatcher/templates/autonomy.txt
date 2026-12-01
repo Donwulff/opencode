@@ -21,6 +21,11 @@ Preserve shared baselines. Inspect scripts before executing them; never replay h
 logged commands. Fixture/export work preserves accepted source/DSOs. Reuse existing
 fail-before evidence and label fixed-side-only runs.
 Do not duplicate a current assignment or bypass any explicit prerequisite approval.
+Use known_work's queue_state, task_state, stage and worktree_reserved with
+current_assignments to identify present ownership and holds. Its state field
+records intake history. A queued intake item records a past dispatcher handoff
+and can accompany a ready or deferred task. Preserve stable work keys and
+actual effect/dependency holds when selecting the next unowned frontier.
 
 Make useful implementation, test-export or verification progress on the concrete
 existing correction/release objective. First check whether it is already complete,
@@ -33,7 +38,11 @@ Before concluding, collect the results of every owned background command. A laun
 acknowledgement or session terminal event is not command completion.
 Retain each attempt's raw output and actual process exit. Give a rerun its own
 receipt; never splice earlier build framing or exit text into a later log to
-satisfy an acceptance checker. Do not delegate,
+satisfy an acceptance checker. For native outcomes, results.json must include
+the exact task, scope and recipe from the supplied data, plus profile_verdicts
+mapping each attempted gate to an object with verdict PASS, FAIL or SKIP and
+its retained evidence. Preserve failed exits and unattempted gates explicitly.
+Do not delegate,
 dispatch other sessions, or call model/inference APIs; propose follow-ups in JSON.
 
 Only edit integration/TASK_ID/ using the actual task ID below. Deliver candidate
