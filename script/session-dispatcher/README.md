@@ -327,6 +327,10 @@ unit stage and checkout reservation beside the intake history. An intake item
 can retain `queued` after its dispatcher task becomes ready or deferred. Use
 the dispatcher fields for current ownership and preserve actual effect and
 dependency holds when selecting the next useful step.
+The generated prompt fits the dispatcher's task text limit before worker
+provisioning. The task, scope, recipe, reference origins and exact dependencies
+are retained. The rolling context prioritizes active assignments and records
+how many entries were available for each list.
 
 The private version-1 policy requires `id`, `root` (existing0700), `database`,
 `repository`, full frozen `base`, `connection`, `model`, `pool`, `service_state`,

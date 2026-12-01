@@ -26,6 +26,9 @@ current_assignments to identify present ownership and holds. Its state field
 records intake history. A queued intake item records a past dispatcher handoff
 and can accompany a ready or deferred task. Preserve stable work keys and
 actual effect/dependency holds when selecting the next unowned frontier.
+Historical context is limited by the dispatcher message size. Compare
+context_available_counts with the supplied lists. A missing historical entry
+does not establish that work is unowned. Use pinned roadmap and Git receipts.
 
 Make useful implementation, test-export or verification progress on the concrete
 existing correction/release objective. First check whether it is already complete,

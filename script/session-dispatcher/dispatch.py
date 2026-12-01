@@ -20,6 +20,9 @@ import urllib.request
 import uuid
 
 
+MAX_TASK_TEXT_BYTES = 65536
+
+
 class DispatchError(Exception):
     pass
 
@@ -368,7 +371,8 @@ class Dispatcher:
 
     def submit(self, task_id, name, text, paths, *, learning=None, _unit=None, _prompt=None, _template_hash=None):
         require(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", task_id), "Invalid task ID")
-        require(text.strip() and len(text.encode()) <= 65536, "Task text must contain 1..65536 bytes")
+        require(text.strip() and len(text.encode()) <= MAX_TASK_TEXT_BYTES,
+                f"Task text must contain 1..{MAX_TASK_TEXT_BYTES} bytes")
         paths = allowed_paths(paths, task_id=task_id)
         request_hash = digest([name, text, paths, learning]) if learning is not None else digest([name, text, paths])
         existing = self.db.execute("SELECT * FROM task WHERE id=?", (task_id,)).fetchone()

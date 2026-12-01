@@ -16,7 +16,7 @@ import subprocess
 import time
 
 from batch import Batch, QueueBusy, restarted_hold, settled_restart_tail, timestamp
-from dispatch import DispatchError, digest, encoded, git, identity, now, require
+from dispatch import MAX_TASK_TEXT_BYTES, DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
 from worktree_guard import (assignment_uses, campaign_uses, checkout_mounted, connections,
@@ -626,36 +626,65 @@ class Autonomy:
         context = {'base': self.c['base'], 'scope': item['scope'], 'scope_authorization': self.c['scopes'][item['scope']],
                    'recipe': item['kind'], 'objective': item['objective'], 'references': item['references'],
                    'allowed_scopes': self.c['scopes'], 'task': task}
-        context['known_correction_anchors'] = self.correction_anchors()
+        context['dependencies'] = item['dependencies']
+        anchors = self.correction_anchors()
+        referenced_anchors = [path for path in anchors if path in item['references']]
+        context['known_correction_anchors'] = referenced_anchors
         snapshot = report(self.d.path)
-        assignments = {item['task_id']:item for item in snapshot['tasks']}
-        known_work = []
-        for row in self.d.db.execute('SELECT key,state,task_id FROM autonomy_item WHERE policy=?', (self.c['id'],)):
+        assignments = {entry['task_id']:entry for entry in snapshot['tasks']}
+        current, historical = [], []
+        own = set()
+        for row in self.d.db.execute(
+                'SELECT key,state,task_id FROM autonomy_item WHERE policy=? ORDER BY updated DESC,key',
+                (self.c['id'],)):
             known = dict(row)
-            assignment = assignments.get(known['task_id'], {})
+            task_id = known['task_id']
+            own.add(task_id)
+            assignment = assignments.get(task_id, {})
             known.update({key:assignment.get(key) for key in
                           ('queue_state','task_state','stage','worktree_reserved')})
-            known_work.append(known)
-        context['known_work'] = known_work
-        row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',(self.c['id'],item['key'])).fetchone()
+            (current if (known['queue_state'] in ('active','pending','continuing','blocked')
+                         or known['state'] in ('pending','enqueue_wait') and not assignment)
+             else historical).append(known)
+        row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',
+                                (self.c['id'], item['key'])).fetchone()
         context['reference_origins'] = json.loads(row[0]).get('reference_origins',{}) if row else {}
         if source not in ('planner','operator-policy'):
             context['parent_delivery'] = next((r for r in snapshot['ready_receipts'] if r['task_id']==source), None)
         boundary = self.c.get('native_profiles', {}).get(item['kind'], 'OFFLINE ONLY: no container/socket/network/native execution or package/source/environment changes. fixture permits host-only tests after confirming all external/native effects are mocked.')
-        context['current_assignments'] = [{k:t.get(k) for k in ('task_id','queue_state','dependencies')} for t in snapshot['tasks'] if t['queue_state'] in ('active','pending','blocked','continuing')]
-        context['proposal_feedback'] = [{'task':r['task_id'],**json.loads(r['detail'])} for r in self.d.db.execute(
+        live = [{k:t.get(k) for k in ('task_id','queue_state','dependencies')} for t in snapshot['tasks']
+                if t['queue_state'] in ('active','pending','blocked','continuing')]
+        live.sort(key=lambda t: t['queue_state']=='blocked')
+        feedback = [{'task':r['task_id'], **json.loads(r['detail'])} for r in self.d.db.execute(
             'SELECT task_id,detail FROM autonomy_seen WHERE policy=? ORDER BY rowid DESC LIMIT 20',(self.c['id'],))]
-        own = {r[0] for r in self.d.db.execute('SELECT task_id FROM autonomy_item WHERE policy=?',(self.c['id'],))}
-        context['completed_deliveries'] = [{'task':r['task_id'],'commit':r['final_commit'],
-            'record':'integration/'+r['task_id']+'/'} for r in snapshot['ready_receipts']
-            if r['task_id'] in own][-32:]
+        completed = [{'task':r['task_id'],'commit':r['final_commit'],'record':'integration/'+r['task_id']+'/'}
+                     for r in snapshot['ready_receipts'] if r['task_id'] in own][-32:]
         standing = self.c.get('standing_native_profiles', {})
         context['available_followup_recipes'] = ['offline','fixture',*(standing if self.c.get('native_operator_seeds_only')
                                                                        else self.c.get('native_profiles',{}))]
         context['standing_native_recipe_scopes'] = standing
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
-        return (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
-                .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n' + json.dumps(context, indent=2))
+        prefix = (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
+                  .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n')
+        sections = [('current_assignments', live), ('known_work', current),
+                    ('known_correction_anchors', [path for path in anchors if path not in referenced_anchors]),
+                    ('completed_deliveries', completed[::-1]), ('proposal_feedback', feedback),
+                    ('known_work', historical)]
+        totals = {}
+        for key, entries in sections:
+            if key not in context:
+                context[key] = []
+            totals[key] = totals.get(key, len(context[key])) + len(entries)
+        context['context_available_counts'] = totals
+        remaining = MAX_TASK_TEXT_BYTES - len((prefix + encoded(context)).encode())
+        require(remaining >= 0, 'Required autonomy instructions exceed the dispatcher task text limit')
+        for key, entries in sections:
+            for entry in entries:
+                extra = len(encoded(entry).encode()) + bool(context[key])
+                if extra <= remaining:
+                    context[key].append(entry)
+                    remaining -= extra
+        return prefix + encoded(context)
 
     def tick(self):
         fd = os.open(str(Path(self.c['root']) / 'writer.lock'), os.O_RDWR | os.O_CREAT, 0o600)
@@ -864,6 +893,8 @@ class Autonomy:
             task='auto-'+digest([self.c['id'],row['key']])[:24]
             detail={}
             try:
+                item=json.loads(row['payload'])
+                prompt=self.prompt(item,task,row['source'])
                 if row['state']=='enqueue_wait':
                     detail=json.loads(row['detail'])
                     name=detail['enqueue_registry']
@@ -894,7 +925,6 @@ class Autonomy:
                             self.save(row['key'], 'pending', {'wait':'checkout_resource_or_admission'})
                             break
                         name,reg,detail=self.new_worker(row['key'],task)
-                item=json.loads(row['payload'])
                 learning={**self.c['learning'],'model':self.c['model']}
                 directory = 'integration/'+task+'/'
                 paths = ([directory+'README.md', directory+'followups.json']
@@ -902,7 +932,7 @@ class Autonomy:
                 detail.update(enqueue_registry=name,enqueue_registration_hash=digest(reg),enqueue_worktree=reg['worktree'])
                 self.save(row['key'],'enqueueing',detail,task)
                 try:
-                    self.batch.enqueue(task,name,self.prompt(item,task,row['source']),paths,learning,item['dependencies'],
+                    self.batch.enqueue(task,name,prompt,paths,learning,item['dependencies'],
                                        purpose='planning' if row['source']=='planner' else 'delivery')
                 except QueueBusy:
                     self.save(row['key'],'enqueue_wait',{'wait':'ledger_writer_busy'},task)

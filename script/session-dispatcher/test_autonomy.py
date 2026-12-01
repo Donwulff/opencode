@@ -538,6 +538,31 @@ class AutonomyTests(unittest.TestCase):
             'SELECT state,issue FROM queued WHERE task_id=?', (task,)).fetchone()[1],
             'Retain the actual unresolved effects hold')
 
+    def test_prompt_budget_keeps_pins_and_live_ownership_with_large_history(self):
+        from dispatch import MAX_TASK_TEXT_BYTES
+        value = self.item()
+        self.auto.add(value, 'operator-policy')
+        self.auto.tick()
+        task = self.dispatcher.db.execute(
+            "SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        self.batch.save(task, 'blocked', 'Unresolved effects')
+        self.dispatcher.db.executemany(
+            'INSERT INTO autonomy_item VALUES (?, ?, ?, ?, NULL, ?, ?, ?)',
+            [('fixture', f'old-{i:04d}-' + 'x'*45, '{}', 'completed',
+              'operator-policy', '{}', '2020-01-01T00:00:00+00:00') for i in range(500)])
+        value = {**value, 'dependencies':[{'task':task, 'when':'integrated'}]}
+        prompt = self.auto.prompt(value, 'delivery-next', 'operator-policy')
+        self.assertLessEqual(len(prompt.encode()), MAX_TASK_TEXT_BYTES)
+        context = json.loads(prompt.split('Operator-policy-bound task data:\n', 1)[1])
+        self.assertEqual(context['objective'], value['objective'])
+        self.assertEqual(context['dependencies'], value['dependencies'])
+        self.assertEqual(context['reference_origins'], {'README.md':self.c['base']})
+        self.assertGreater(context['context_available_counts']['known_work'],
+                           len(context['known_work']))
+        held = next(item for item in context['known_work'] if item['task_id']==task)
+        self.assertEqual(held['queue_state'], 'blocked')
+        self.assertTrue(held['worktree_reserved'])
+
     def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
         self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
                               'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},
