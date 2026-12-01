@@ -816,7 +816,9 @@ class Autonomy:
         pending = pending_deliveries()
         if len(pending) >= self.c['backlog']: return {'state':'backlog_ready'}
         rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state IN ('pending','enqueue_wait') "
-                                 "ORDER BY state='enqueue_wait' DESC,rowid", (self.c['id'],)).fetchall()
+                                 "ORDER BY state='enqueue_wait' DESC,source='planner',rowid", (self.c['id'],)).fetchall()
+        if not rows and pending:
+            return {'state':'backlog_ready'}
         if not rows and self.task_budget_reached():
             return {'state':'task_budget_reached'}
         if not rows and self.d.db.execute("SELECT 1 FROM autonomy_item a JOIN queued q ON q.task_id=a.task_id WHERE a.policy=? AND a.source='planner' AND q.state IN ('pending','active','continuing')",(self.c['id'],)).fetchone():

@@ -465,7 +465,11 @@ class Batch:
                     self.save(task_id, "blocked", str(error))
             reasons = {}
             waiting_dependencies = False
-            pending_rows = self.d.db.execute("SELECT * FROM queued WHERE state='pending' ORDER BY coalesce(json_extract(spec,'$.purpose'),'delivery')='shadow_review',created,task_id").fetchall()
+            pending_rows = self.d.db.execute(
+                """SELECT * FROM queued WHERE state='pending'
+                   ORDER BY CASE json_extract(spec,'$.purpose')
+                                WHEN 'planning' THEN 1 WHEN 'shadow_review' THEN 2 ELSE 0 END,
+                            created,task_id""").fetchall()
             if self.fair_shadow:
                 recent = self.d.db.execute("SELECT coalesce(json_extract(q.spec,'$.purpose'),'delivery') FROM queued q JOIN task t ON t.id=q.task_id ORDER BY t.created DESC,t.id DESC LIMIT 3").fetchall()
                 shadow_active = self.d.db.execute("SELECT 1 FROM queued WHERE state='active' AND json_extract(spec,'$.purpose')='shadow_review'").fetchone()

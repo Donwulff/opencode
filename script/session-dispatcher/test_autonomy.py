@@ -179,6 +179,14 @@ class AutonomyTests(unittest.TestCase):
             self.git('commit','--allow-empty','-m','Unrelated observer bookkeeping')
             finish_planner(2)
 
+    def test_intake_prefers_delivery_when_an_older_plan_is_waiting(self):
+        self.c['backlog'] = 1
+        self.auto.add({**self.item('older-plan'), 'kind':'offline'}, 'planner')
+        self.auto.add(self.item('newer-delivery'), 'operator-policy')
+        self.auto.tick()
+        states = dict(self.dispatcher.db.execute('SELECT key,state FROM autonomy_item'))
+        self.assertEqual(states, {'older-plan':'pending', 'newer-delivery':'queued'})
+
     def test_transient_pre_admission_failure_keeps_work_pending(self):
         self.auto.add(self.item(),'operator-policy')
         with patch.object(self.auto, 'worker', side_effect=DispatchError('Host resource probe failed')):

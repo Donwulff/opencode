@@ -34,6 +34,16 @@ class BatchTests(unittest.TestCase):
     def enqueue(self, task='doc-1', worker='worker'):
         return self.batch.enqueue(task, worker, 'Change pending to verified.', ['README.md'], self.policy)
 
+    def test_pending_delivery_takes_capacity_before_older_planning_sweep(self):
+        self.batch.enqueue('older-plan', 'worker', 'Plan the next work.',
+                           ['README.md'], self.policy, purpose='planning')
+        self.second_session()
+        self.enqueue('newer-delivery', 'second')
+        self.batch.tick(self.at)
+        states = dict(self.dispatcher.db.execute('SELECT task_id,state FROM queued'))
+        self.assertEqual(states, {'older-plan': 'pending', 'newer-delivery': 'active'})
+        self.assertEqual(len(self.api.posts), 1)
+
     def test_tick_recovers_a_clean_late_commit_without_repeating_the_assignment(self):
         self.policy['enabled']=False
         self.enqueue()
