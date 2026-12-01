@@ -21,6 +21,7 @@ import uuid
 
 
 MAX_TASK_TEXT_BYTES = 65536
+OBSERVATION_INCOMPLETE = "Observation incomplete; cursor retained, no request retried"
 
 
 class DispatchError(Exception):
@@ -620,7 +621,7 @@ class Dispatcher:
             else:
                 self.update(task_id, state="uncertain", issue="No attributable terminal completion; inspect actual Git/effects")
         except (DispatchError, OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            self.update(task_id, state="uncertain", issue="Observation incomplete; cursor retained, no request retried")
+            self.update(task_id, state="uncertain", issue=OBSERVATION_INCOMPLETE)
         return self.status(task_id)
 
     def verify(self, task_id, commit):

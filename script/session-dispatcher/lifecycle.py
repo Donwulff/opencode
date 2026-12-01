@@ -12,8 +12,10 @@ import sqlite3
 from string import Template
 import time
 
-from dispatch import Dispatcher, DispatchError, allowed_paths, digest, encoded, git, identity, now, require
+from dispatch import OBSERVATION_INCOMPLETE, Dispatcher, DispatchError, allowed_paths, digest, encoded, git, identity, now, require
 
+
+LEARNING_HISTORY_UNEXPLAINED = "Learning history has unexplained changes/gaps"
 
 def snapshot_policy(policy, worktree):
     require(set(policy) <= {"prompt", "model", "allow", "max_active", "wait_seconds", "enabled"}, "Unknown learning policy key")
@@ -187,15 +189,30 @@ class Lifecycle:
     def retry_observation_locked(self, task_id):
         """Retry deterministic observation/Git checks, never execution or a mutation."""
         unit, task = self.unit(task_id), self.d.task(task_id)
+        hold = unit["detail"].get("issue")
         if (unit["stage"] == "needs_review" and unit["fork_id"] and unit["child_id"]
-                and unit["detail"].get("issue") in (
+                and hold in (
                     "Original session advanced after verification",
-                    "Learning effects/observation uncertain; no resubmission")
+                    "Learning effects/observation uncertain; no resubmission",
+                    LEARNING_HISTORY_UNEXPLAINED)
                 and task["state"] == "verified" and task["verification"]):
             # Observe an existing fork only. Its terminal may arrive after an idle
             # snapshot; normal learning accounting still checks every edit/effect.
             if not self.d.db.execute("SELECT 1 FROM task WHERE id=?", (unit["child_id"],)).fetchone():
                 return False
+            child = self.d.task(unit["child_id"])
+            if hold == LEARNING_HISTORY_UNEXPLAINED:
+                # A successful terminal can precede a late usage event between
+                # observation and replay. Actual history hazards stay held.
+                if (child["issue"] != OBSERVATION_INCOMPLETE or child["hazard"]
+                        or child["terminal"] != "succeeded" or not child["enqueued"] or not child["delivered"]):
+                    return False
+                child_registration = json.loads(child["registry"])
+                observer = self.d.client_factory(child_registration["connection"])
+                self.d.check_binding(child_registration, observer)
+                require(child["session_id"] == unit["fork_id"] and observer.idle(child["session_id"]),
+                        "Learning session changed while accounting")
+                observer.viewed_suffix(child["session_id"], child["cursor"], allow_usage=True)
             self.d.reconcile(unit["child_id"])
             child = self.d.task(unit["child_id"])
             if (child["state"] != "completed" or child["terminal"] != "succeeded"
@@ -344,7 +361,7 @@ class Lifecycle:
                 return self.unit(task_id)
             require(child["delivered"] and child["enqueued"], "No attributable learning delivery")
             require(not child["issue"] and child["hazard"] in (None, "Execution failed/interrupted; effects may already exist"),
-                    "Learning history has unexplained changes/gaps")
+                    LEARNING_HISTORY_UNEXPLAINED)
             require(client.tail(sid) == child["cursor"], "Learning session changed while accounting")
             # All three native writers share permission action "edit". Detect successful use
             # of a different writer from durable events; permissions cannot enforce its name.

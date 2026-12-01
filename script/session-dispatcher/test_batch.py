@@ -93,6 +93,39 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(self.api.posts), 2)
         self.assertEqual(self.api.forks, 1)
 
+    def test_tick_recovers_a_successful_learning_child_after_an_incomplete_observation(self):
+        from dispatch import OBSERVATION_INCOMPLETE
+        from lifecycle import LEARNING_HISTORY_UNEXPLAINED
+
+        self.enqueue()
+        self.batch.tick(self.at)
+        self.commit()
+        self.api.finish()
+        self.batch.tick(self.at)
+        unit = self.batch.life.unit('doc-1')
+        self.assertEqual(unit['stage'], 'learning')
+        self.api.finish(unit['fork_id'])
+        child = unit['child_id']
+        self.dispatcher.reconcile(child)
+        self.assertEqual(self.dispatcher.task(child)['terminal'], 'succeeded')
+        self.api.append(unit['fork_id'], 'session.usage.recorded', source='compaction',
+                        cost=0, tokens={'input':123})
+        self.dispatcher.update(child, state='uncertain', issue=OBSERVATION_INCOMPLETE,
+                               hazard='Observed session has a real event gap')
+        self.batch.life.save('doc-1', 'needs_review', issue=LEARNING_HISTORY_UNEXPLAINED)
+        self.batch.save('doc-1', 'blocked', LEARNING_HISTORY_UNEXPLAINED)
+        self.configure(state='paused')
+        self.batch.tick(self.at)
+        self.assertEqual(self.batch.life.unit('doc-1')['stage'], 'needs_review')
+        self.dispatcher.update(child, hazard=None)
+        self.batch.tick(self.at)
+        self.assertEqual(self.batch.life.unit('doc-1')['stage'], 'ready')
+        self.assertEqual(self.dispatcher.task(child)['state'], 'accounted')
+        self.assertEqual(self.dispatcher.db.execute(
+            "SELECT state FROM queued WHERE task_id='doc-1'").fetchone()[0], 'ready')
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(self.api.forks, 1)
+
     def second(self):
         repo = self.root / 'second'
         self.git('worktree', 'add', '-b', 'second', str(repo))

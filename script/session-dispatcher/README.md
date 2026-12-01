@@ -1108,8 +1108,10 @@ offline correction route while preserving each qualification result.
 A background continuation observed while it is running remains observable through
 its final terminal event, even after its intermediate terminal was cleared.
 A held learning fork can resume accounting when its retained successful terminal
-arrives or the parent has only a late usage/view suffix. Recovery checks the
-existing child identity, idle sessions and unchanged task commit, then applies
+arrives or the parent has only a late usage/view suffix. A completed child
+with an incomplete observation can also recover when its retained suffix
+contains only usage or view events and the full replay succeeds. Recovery
+checks the existing child identity, idle sessions and unchanged task commit, then applies
 the normal edit and effect checks. It also runs while admissions are paused.
 Missing outcomes, foreign input and changed task commits retain their holds.
 

@@ -12,7 +12,7 @@ import sys
 import time
 
 from dispatch import MAX_TASK_TEXT_BYTES, Dispatcher, DispatchError, allowed_paths, digest, encoded, now, require
-from lifecycle import Lifecycle, snapshot_policy
+from lifecycle import LEARNING_HISTORY_UNEXPLAINED, Lifecycle, snapshot_policy
 from dependencies import Dependencies, normalize
 
 
@@ -430,11 +430,12 @@ class Batch:
             # snapshot. Recheck only mechanical observation holds, never resend work.
             for row in self.d.db.execute("""SELECT q.task_id FROM queued q JOIN unit u ON u.task_id=q.task_id
                     WHERE q.state='blocked' AND u.stage='needs_review'
-                    AND q.issue IN (?,?,?,?)""", (
+                    AND q.issue IN (?,?,?,?,?)""", (
                         "Verify requires a clean worktree at the supplied commit",
                         "Task execution needs review; no learning started",
                         "Original session advanced after verification",
-                        "Learning effects/observation uncertain; no resubmission")).fetchall():
+                        "Learning effects/observation uncertain; no resubmission",
+                        LEARNING_HISTORY_UNEXPLAINED)).fetchall():
                 try:
                     if self.life.retry_observation_locked(row[0]):
                         self.save(row[0], "active", None)
