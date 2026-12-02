@@ -138,7 +138,6 @@ class Shadow:
         while pending:
             path, depth = pending.pop(0)
             if path in exported: continue
-            require(len(exported) < 256, 'Narrow the shadow reference closure')
             origin = receipt['final_commit'] if path in paths else references.get(path, receipt['final_commit'])
             require(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', origin), 'Invalid frozen input origin')
             blob, directory_link = evidence_blob(repo, origin, path)

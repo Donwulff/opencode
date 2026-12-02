@@ -74,6 +74,30 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(len(self.api.creates),1)
         self.assertEqual(self.git('rev-parse','HEAD'),body['receipt']['final_commit'])
 
+    def test_capture_retains_many_small_delivery_files_within_byte_budget(self):
+        self.configure(capacity=1)
+        self.approve()
+        task = 'small-receipts'
+        self.policy['enabled'] = False
+        self.batch.enqueue(task, 'worker', 'Record ordinary fixture receipts.',
+                           [f'integration/{task}/'], self.policy)
+        self.batch.tick(self.at)
+        folder = self.repo / 'integration' / task
+        folder.mkdir(parents=True)
+        for number in range(262):
+            (folder / f'{number}.txt').write_text(f'Ordinary fixture {number} passed.\n')
+        self.git('add', str(folder))
+        self.git('commit', '-m', f'Record fixture receipts\n\nOpenCode-Task: {task}')
+        self.api.finish()
+        self.configure(state='paused')
+        self.batch.tick(self.at)
+
+        case = self.shadow.capture(task)
+        body = json.loads((Path(case['directory']) / 'input.json').read_text())
+        self.assertEqual(case['stage'], 'queued')
+        self.assertEqual(len(body['file_origins']), 262)
+        self.assertEqual(len(list((Path(case['directory']) / 'evidence' / 'integration' / task).iterdir())), 262)
+
     def test_capture_freezes_declared_input_at_its_origin_commit(self):
         from autonomy import Autonomy
         self.git('checkout','target')
