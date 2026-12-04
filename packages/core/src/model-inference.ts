@@ -11,9 +11,9 @@ const requests = KeyedMutex.makeUnsafe<string>()
 export const serialize =
   (model: ModelResolver.Resolved, request: LLMRequest) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
-    if (!model.foregroundOnly || !request.promptCacheKey) return effect
+    if (!model.foregroundOnly || !request.affinity) return effect
     const endpoint =
       request.model.route.protocol === "ai-sdk" ? model.inferenceBaseURL : request.model.route.endpoint.baseURL
     const backend = endpoint ? `endpoint:${endpoint.replace(/\/+$/, "")}` : `provider:${model.ref.providerID}`
-    return requests.withLock(JSON.stringify([backend, request.promptCacheKey]))(effect)
+    return requests.withLock(JSON.stringify([backend, request.affinity]))(effect)
   }

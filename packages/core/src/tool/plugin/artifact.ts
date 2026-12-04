@@ -5,8 +5,6 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import { optional } from "@opencode/schema/schema"
 import { Effect, Schema, Stream } from "effect"
 import { Artifact } from "../../artifact.js"
-import { Config } from "../../config.js"
-import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { CommandGuard } from "../command-guard.js"
 import { Flag } from "../../flag.js"
 
@@ -48,7 +46,6 @@ const DeleteToolOutput = Schema.Struct({
 export const Plugin = {
   id: "opencode.tool.artifact",
   effect: Effect.fn("ArtifactTools.Plugin")(function* (ctx: Context) {
-    const config = yield* Config.Service
     const artifacts = yield* Artifact.Service
     const guard = yield* CommandGuard.make()
 
@@ -58,14 +55,13 @@ export const Plugin = {
       yield* ctx.tool.reload()
     })
 
-    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, refreshTools)
     yield* ctx.event.subscribe({ types: [Artifact.Event.Updated.type] }).pipe(
       Stream.runForEach(() => refreshTools),
       Effect.forkScoped({ startImmediately: true }),
     )
 
     const flags = yield* Flag.Service
-    const enabled = () => flags.resolve(loaded.entries).artifacts.enabled
+    const enabled = () => flags.current().artifacts.enabled
     const failure = (error: { readonly message: string }) => new ToolFailure({ message: error.message, error })
 
     yield* ctx.tool
@@ -102,7 +98,7 @@ export const Plugin = {
           description: "Read an artifact's metadata and file contents so you can inspect or update it.",
           input: ReadToolInput,
           output: Artifact.Content,
-          options: { namespace: "opencode", codemode: true },
+          options: { namespace: "opencode", codemode: { idempotent: true } },
           execute: (input) =>
             artifacts.get(input.id).pipe(
               Effect.map((content) => ({

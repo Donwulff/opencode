@@ -29,7 +29,7 @@ import { tmpdir, withTempDir } from "./fixture/tmpdir"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
-import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { noToolCalls, toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
 
 const writeToolNode = makeLocationNode({
   name: "test/write-tool-plugin",
@@ -176,6 +176,7 @@ describe("WriteTool", () => {
             const services = yield* CodeModeTool.services
             const codeMode = CodeModeTool.create(
               { tools: new Map() },
+              { full: true, agents: false },
               () => Effect.die("The program calls no tools."),
               permission,
               services,
@@ -185,7 +186,13 @@ describe("WriteTool", () => {
                 code: `const file = Bun.file("existing.txt")
                   return (await Promise.allSettled([file.write("after"), file.delete()])).map(result => result.status)`,
               },
-              { sessionID, ...toolIdentity, id: Tool.CallID.make("call_write_guard"), progress: () => Effect.void },
+              {
+                sessionID,
+                ...toolIdentity,
+                id: Tool.CallID.make("call_write_guard"),
+                progress: () => Effect.void,
+                tool: noToolCalls,
+              },
             )
             expect(JSON.parse(result.output.output)).toEqual(["rejected", "rejected"])
             expect(fixture.assertions.map((input) => input.action)).toEqual(["read"])

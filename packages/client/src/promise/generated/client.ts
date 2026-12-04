@@ -249,8 +249,18 @@ import type {
   ExperimentalPersistentPtyConnectTokenOutput,
   ExperimentalMediaGetInput,
   ExperimentalMediaGetOutput,
+  ExperimentalBlobListInput,
+  ExperimentalBlobListOutput,
+  ExperimentalBlobCreateInput,
+  ExperimentalBlobCreateOutput,
   ExperimentalBlobGetInput,
   ExperimentalBlobGetOutput,
+  ExperimentalBlobContentInput,
+  ExperimentalBlobContentOutput,
+  ExperimentalBlobUpdateInput,
+  ExperimentalBlobUpdateOutput,
+  ExperimentalBlobRemoveInput,
+  ExperimentalBlobRemoveOutput,
   ExperimentalBrowserTunnelOutput,
   ExperimentalAutomationCreateInput,
   ExperimentalAutomationCreateOutput,
@@ -287,6 +297,8 @@ import type {
   ExperimentalMachineAddOutput,
   ExperimentalMachineRemoveInput,
   ExperimentalMachineRemoveOutput,
+  ExperimentalMachineUpdateInput,
+  ExperimentalMachineUpdateOutput,
   ExperimentalPushGetOutput,
   ExperimentalPushDeviceRegisterInput,
   ExperimentalPushDeviceRegisterOutput,
@@ -853,7 +865,7 @@ export function make(options: ClientOptions) {
             path: `/api/session/${encodeURIComponent(input.sessionID)}/shell`,
             body: { id: input["id"], command: input["command"] },
             successStatus: 204,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 409, 503],
             empty: true,
           },
           requestOptions,
@@ -1149,7 +1161,7 @@ export function make(options: ClientOptions) {
               path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/skill`,
               body: { id: input["id"], resume: input["resume"] },
               successStatus: 204,
-              declaredStatuses: [400, 401, 404, 502],
+              declaredStatuses: [400, 401, 404, 409, 502],
               empty: true,
             },
             requestOptions,
@@ -1416,7 +1428,7 @@ export function make(options: ClientOptions) {
               query: { location: input["location"], path: input["path"] },
               body: input["payload"],
               successStatus: 200,
-              declaredStatuses: [400, 401, 404],
+              declaredStatuses: [400, 401, 404, 503],
               empty: false,
               binaryBody: true,
             },
@@ -1602,15 +1614,75 @@ export function make(options: ClientOptions) {
           ),
       },
       blob: {
-        get: (input: ExperimentalBlobGetInput, requestOptions?: RequestOptions) =>
-          request<ExperimentalBlobGetOutput>(
+        list: (input?: ExperimentalBlobListInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalBlobListOutput>(
             {
               method: "GET",
-              path: `/api/experimental/blob/${encodeURIComponent(input.id)}`,
+              path: `/api/experimental/blob`,
+              query: { sessionID: input?.["sessionID"], limit: input?.["limit"], cursor: input?.["cursor"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        create: (input: ExperimentalBlobCreateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalBlobCreateOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/blob`,
+              query: { name: input["name"], sessionID: input["sessionID"] },
+              body: input["payload"],
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 503],
+              empty: false,
+              binaryBody: true,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        get: (input: ExperimentalBlobGetInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalBlobGetOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/blob/${encodeURIComponent(input.blobID)}`,
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        content: (input: ExperimentalBlobContentInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalBlobContentOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/blob/${encodeURIComponent(input.blobID)}/content`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404],
               empty: false,
               binary: true,
+            },
+            requestOptions,
+          ),
+        update: (input: ExperimentalBlobUpdateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalBlobUpdateOutput }>(
+            {
+              method: "PATCH",
+              path: `/api/experimental/blob/${encodeURIComponent(input.blobID)}`,
+              body: { name: input["name"], metadata: input["metadata"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        remove: (input: ExperimentalBlobRemoveInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalBlobRemoveOutput>(
+            {
+              method: "DELETE",
+              path: `/api/experimental/blob/${encodeURIComponent(input.blobID)}`,
+              successStatus: 204,
+              declaredStatuses: [400, 401, 404],
+              empty: true,
             },
             requestOptions,
           ),
@@ -1870,6 +1942,18 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ),
+        update: (input: ExperimentalMachineUpdateInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalMachineUpdateOutput }>(
+            {
+              method: "POST",
+              path: `/api/experimental/machine/${encodeURIComponent(input.name)}/update`,
+              body: { version: input["version"], mode: input["mode"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 403, 404, 409, 503],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
       },
       push: {
         get: (requestOptions?: RequestOptions) =>
@@ -2097,12 +2181,12 @@ export function make(options: ClientOptions) {
           ),
       },
       config: {
-        update: (input: ExperimentalConfigUpdateInput, requestOptions?: RequestOptions) =>
+        update: (input?: ExperimentalConfigUpdateInput, requestOptions?: RequestOptions) =>
           request<ExperimentalConfigUpdateOutput>(
             {
               method: "PATCH",
               path: `/api/experimental/config`,
-              body: { shell: input["shell"] },
+              body: { shell: input?.["shell"], agents: input?.["agents"] },
               successStatus: 204,
               declaredStatuses: [400, 401, 404],
               empty: true,
@@ -2569,7 +2653,7 @@ export function make(options: ClientOptions) {
             path: `/api/fs/read/${encodePath(input.path)}`,
             query: { location: input["location"] },
             successStatus: 200,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 503],
             empty: false,
             binary: true,
           },
@@ -2582,7 +2666,7 @@ export function make(options: ClientOptions) {
             path: `/api/fs/list`,
             query: { location: input?.["location"], path: input?.["path"] },
             successStatus: 200,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 503],
             empty: false,
           },
           requestOptions,
@@ -2594,7 +2678,7 @@ export function make(options: ClientOptions) {
             path: `/api/fs/find`,
             query: { location: input["location"], query: input["query"], type: input["type"], limit: input["limit"] },
             successStatus: 200,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 503],
             empty: false,
           },
           requestOptions,
@@ -2684,7 +2768,7 @@ export function make(options: ClientOptions) {
               env: input?.["env"],
             },
             successStatus: 200,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 503],
             empty: false,
           },
           requestOptions,
@@ -2768,7 +2852,7 @@ export function make(options: ClientOptions) {
               metadata: input["metadata"],
             },
             successStatus: 200,
-            declaredStatuses: [400, 401, 404],
+            declaredStatuses: [400, 401, 404, 503],
             empty: false,
           },
           requestOptions,

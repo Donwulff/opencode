@@ -2,16 +2,17 @@ export * as ShellTool from "./shell.js"
 
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
-import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
+import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { Shell as ShellSchema } from "@opencode/schema/shell"
+import type { Tool } from "@opencode/schema/tool"
 import { isRecord } from "@opencode/util/record"
 import { Clock, Deferred, Effect, Fiber, Option, Schema, Stream, Struct } from "effect"
 import { Agent } from "../../agent.js"
 import { Bus } from "../../bus.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
 import { CodeModeTool } from "../../codemode/tool.js"
 import { Config } from "../../config.js"
-import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
 import { KeyedMutex } from "../../effect/keyed-mutex.js"
 import { Environment } from "../../environment/index.js"
 import { Flag } from "../../flag.js"
@@ -28,7 +29,7 @@ import { Shell } from "../../shell.js"
 import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { ShellResult } from "../../shell/result.js"
-import { Tool } from "../../tool.js"
+import { RequestModel } from "../../tool.js"
 import { auditLogger } from "../../util/audit.js"
 import { CommandGuard } from "../command-guard.js"
 import { toolFailure } from "../runtime.js"
@@ -50,7 +51,7 @@ const OS =
       : process.platform === "linux"
         ? "Linux"
         : process.platform
-const description = (shell?: string, background = true, codeMode = false) =>
+const description = (shell?: string, codeMode = false, background = true) =>
   [
     "Execute a shell command and return its output.",
     ...(shell ? [`Commands run on ${OS} using ${shell}.`] : []),
@@ -58,26 +59,23 @@ const description = (shell?: string, background = true, codeMode = false) =>
     "Prefer dedicated tools over shell commands when possible.",
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
-    codeMode
-      ? "Commands still running after their timeout move to the background if the model allows backgrounding."
+    // Code Mode has no timeout or background parameter unless the model forbids backgrounding.
+    ...(codeMode
+      ? background
+        ? ["Commands run until they exit."]
+        : [
+            `Shell calls run one at a time in the foreground. The default timeout is ${CODE_MODE_TIMEOUT_MS} ms. When the timeout expires, the command is stopped rather than backgrounded.`,
+          ]
       : background
-        ? "Commands still running after their timeout move to the background."
-        : `Shell calls run one at a time in the foreground. The default timeout is ${DEFAULT_TIMEOUT_MS} ms. Specify a longer timeout for tests or builds expected to exceed this duration. When the timeout expires, the command is stopped rather than backgrounded.`,
-    ...(background && !codeMode
-      ? ["Background commands return immediately, and you will be notified when they complete."]
-      : []),
+        ? [
+            "Commands still running after their timeout move to the background.",
+            "Background commands return immediately, and you will be notified when they complete.",
+          ]
+        : [
+            `Shell calls run one at a time in the foreground. The default timeout is ${DEFAULT_TIMEOUT_MS} ms. Specify a longer timeout for tests or builds expected to exceed this duration. When the timeout expires, the command is stopped rather than backgrounded.`,
+          ]),
     "The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
   ].join(" ")
-
-const timeoutDescription = (foreground: number, background: boolean) =>
-  `Optional timeout in milliseconds (default ${foreground}). ${
-    background
-      ? "When it expires, a foreground command moves to the background and a background command is stopped."
-      : "When it expires, the command is stopped."
-  }`
-
-const timeoutInput = (foreground: number) =>
-  Schema.optionalKey(NonNegativeInt).annotate({ description: timeoutDescription(foreground, true) })
 
 export const Input = Schema.Struct({
   command: Schema.String.annotate({ description: "Shell command string to execute" }),
@@ -85,19 +83,16 @@ export const Input = Schema.Struct({
     description:
       "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
   }),
-  timeout: timeoutInput(DEFAULT_TIMEOUT_MS),
+  timeout: Schema.optionalKey(NonNegativeInt).annotate({
+    description: `Optional timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}). When it expires, a foreground command moves to the background and a background command is stopped.`,
+  }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
       "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
   }),
 })
 
-const CodeModeInput = Schema.Struct({
-  ...Struct.omit(Input.fields, ["background"]),
-  timeout: Schema.optionalKey(NonNegativeInt).annotate({
-    description: `Optional timeout in milliseconds (default ${CODE_MODE_TIMEOUT_MS}). When it expires, the command moves to the background if the model allows backgrounding, or stops otherwise.`,
-  }),
-})
+const CodeModeInput = Schema.Struct(Struct.omit(Input.fields, ["timeout", "background"]))
 
 const StructuredOutput = Schema.Struct({
   shellID: Schema.optionalKey(Schema.String).annotate({
@@ -113,7 +108,7 @@ const StructuredOutput = Schema.Struct({
     description:
       "Why the command ended without an exit code, when the reason is known: the machine's worker restarted or lost the process, or the local process daemon stopped",
   }),
-  outputPath: Schema.optionalKey(Schema.String).annotate({
+  fullOutputPath: Schema.optionalKey(Schema.String).annotate({
     description: "File with the full output, when output was truncated or the command is running in the background",
   }),
   pid: Schema.optionalKey(NonNegativeInt).annotate({
@@ -122,14 +117,14 @@ const StructuredOutput = Schema.Struct({
   wallTimeSeconds: Schema.Number.annotate({ description: "Seconds since the command started" }),
   output: Schema.String.annotate({
     description:
-      "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the output streams to outputPath.",
+      "Combined stdout and stderr as one string; there are no separate stdout or stderr fields. While shellID is present it is a notice instead, and the full output streams to fullOutputPath.",
   }),
 })
 
 type Output = ReturnType<typeof ShellResult.output> & {
   status: "completed" | "running"
   wallTimeSeconds: number
-  outputPath?: string
+  fullOutputPath?: string
   shellID?: string
   pid?: number
 }
@@ -177,7 +172,7 @@ const backgroundResult = (info: ShellSchema.Info, now: number, timeout?: number)
   output: backgroundText(info, timeout),
   wallTimeSeconds: wallTimeSeconds(info.time, now),
   shellID: info.id,
-  outputPath: info.file,
+  fullOutputPath: info.file,
   ...(info.pid === undefined ? {} : { pid: info.pid }),
   truncated: false,
   status: "running" as const,
@@ -193,10 +188,22 @@ const notify = Effect.fnUntraced(function* (
     readonly shellID: string
     readonly command: string
     readonly settled: Deferred.Deferred<Output>
+    readonly worker?: boolean
+    readonly isClosed?: () => Effect.Effect<boolean>
   },
 ) {
   const info = (yield* jobs.wait({ id: input.id })).info
   if (!info || info.status === "running") return
+  // Worker teardown (`cancelSession`) cancels jobs without emitting cancel notices.
+  if (input.worker && info.status === "cancelled" && !(yield* jobs.isCancelled(input.id))) return
+  if (
+    CodeModeAgents.isStopping(input.sessionID) ||
+    (input.worker && !CodeModeAgents.isOpenWorker(input.sessionID)) ||
+    (input.isClosed !== undefined && (yield* input.isClosed()))
+  ) {
+    if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
+    return
+  }
   const output = info.status === "completed" ? yield* Deferred.await(input.settled) : undefined
   const text = output ? (info.output ?? "") : info.status === "error" ? (info.error ?? "Command failed") : "Cancelled"
   // A session deleted while its command ran has no one left to tell.
@@ -205,6 +212,7 @@ const notify = Effect.fnUntraced(function* (
       ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
       description: input.command,
+      ...(input.worker ? { resume: false } : {}),
       ...ShellResult.notification({
         jobID: input.id,
         shellID: input.shellID,
@@ -227,7 +235,7 @@ const finished = Effect.fnUntraced(function* (shell: Shell.Interface, info: Shel
     ...ShellResult.output(result),
     status: "completed" as const,
     wallTimeSeconds: wallTimeSeconds(result.info.time, completed),
-    ...(result.capture.truncated ? { outputPath: result.info.file } : {}),
+    ...(result.capture.truncated ? { fullOutputPath: result.info.file } : {}),
   }
 })
 
@@ -239,7 +247,6 @@ const startJob = Effect.fnUntraced(function* (
     readonly sessionID: SessionSchema.ID
     readonly info: ShellSchema.Info
     readonly background?: boolean
-    readonly canBackground?: boolean
     readonly notificationID?: SessionMessage.ID
     readonly timeout?: () => number
   },
@@ -260,7 +267,6 @@ const startJob = Effect.fnUntraced(function* (
     },
     ...(input.notificationID ? { notificationID: input.notificationID } : {}),
     background: input.background,
-    canBackground: input.canBackground,
     run: finished(shell, info).pipe(
       Effect.tap((output) => Deferred.succeed(settled, output)),
       Effect.map((output) => resultMessages(output, input.timeout?.()).join("\n\n")),
@@ -332,13 +338,14 @@ export const Plugin = {
     const sessions = yield* Session.Service
     const agents = yield* Agent.Service
     const jobs = yield* Job.Service
-    const models = yield* Model.Service
     const access = yield* FileAccess.Service
     const currentWorkingDirectory = yield* Environment.workingDirectoryResolver
     const shell = yield* Shell.Service
     const shellSelect = yield* ShellSelect.Service
     const compatibleShell = shellSelect.resolve({ priority: "compat" })
     const permission = yield* Permission.Service
+    const flags = yield* Flag.Service
+    const models = yield* Model.Service
     const guard = yield* CommandGuard.make()
     const config = yield* Config.Service
 
@@ -355,9 +362,6 @@ export const Plugin = {
       const effective = yield* ModelResolver.withVariant(model, ref.variant).pipe(Effect.orElseSucceed(() => model))
       return ModelResolver.shellForegroundOnly(effective.settings)
     })
-    // Internal plugins are not re-run on config changes, so reload the tool transform instead.
-    const loaded = yield* ConfigEntryObserver.observe(config, ctx.event, ctx.tool.reload())
-    const flags = yield* Flag.Service
 
     const prepare = Effect.fn("ShellTool.prepare")(function* (
       invocation: ShellCreateBefore,
@@ -423,7 +427,22 @@ export const Plugin = {
       shellID: string,
       command: string,
       settled: Deferred.Deferred<Output>,
-    ) => shell.watch(notify(sessions, jobs, { sessionID, id, shellID, command, settled }))
+    ) =>
+      shell.watch(
+        notify(sessions, jobs, {
+          sessionID,
+          id,
+          shellID,
+          command,
+          settled,
+          worker: CodeModeAgents.isOpenWorker(sessionID),
+          isClosed: () =>
+            sessions.get(sessionID).pipe(
+              Effect.map((session) => CodeModeAgents.isClosedWorker(session.id, session.metadata)),
+              Effect.orElseSucceed(() => false),
+            ),
+        }),
+      )
 
     // Stops the command of a call the user asked to stop, and fails the call with the output so far. The command
     // stays observable, output file included.
@@ -460,11 +479,11 @@ export const Plugin = {
         editor.add({
           name,
           // With full_codemode, shell is allowed in Code Mode and pinned so the catalog always lists it.
-          options: flags.resolve(loaded.entries).full_codemode.enabled
+          options: flags.current().full_codemode.enabled
             ? {
                 codemode: {
                   pinned: true,
-                  description: description(shellName, true, true),
+                  description: description(shellName, true),
                   input: CodeModeInput,
                 },
               }
@@ -474,19 +493,23 @@ export const Plugin = {
           output: StructuredOutput,
           execute: (input, context) =>
             Effect.gen(function* () {
-              // The model's setting may forbid backgrounding; the call then runs in the foreground even if it asks
-              // for it, and its timeout stops the command instead of moving it to the background.
-              const request = yield* Tool.RequestModel
+              const request = yield* RequestModel
               const model = request?.ref ?? (yield* sessionModel(context.sessionID))
               const canBackground = !(request?.foregroundOnly ?? (yield* backgroundDisabled(model)))
-              // Code Mode input has no background parameter.
+              // A background command's timeout stops it. A Code Mode command has no timeout and runs until it exits,
+              // unless the model forbids backgrounding: then it stops at its timeout. An automation has no one to move
+              // a command to, so it runs until it exits or the automation's time limit stops the program.
               const background = canBackground && "background" in input && input.background === true
-              // A foreground timeout of 0 falls back to the default, so a call can't block until the command exits.
-              const foreground = input.timeout || (context.codemode ? CODE_MODE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)
-              const timeout = background ? (input.timeout ?? 0) : foreground
+              const stops = background || (context.codemode === true && canBackground)
+              const requested = "timeout" in input ? input.timeout : undefined
+              const timeout =
+                !canBackground && context.codemode === true
+                  ? requested || CODE_MODE_TIMEOUT_MS
+                  : stops
+                    ? (requested ?? 0)
+                    : requested || DEFAULT_TIMEOUT_MS
               let finalTimeout = timeout
-              // Uninterruptible from spawning to blocking, so an interrupt cannot orphan a started command.
-              const execute = Effect.uninterruptibleMask((restore) =>
+              const effect = Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
                   // Listens for the user's stop for the whole call, starting before the command does, so a stop always
                   // reaches this tool through `cancel` instead of interrupting it, even while the command starts.
@@ -506,8 +529,8 @@ export const Plugin = {
                   )
                   // An automation's code has nobody to hear how a backgrounded command ends. There a timeout stops the
                   // command and fails the call, and the command gets no job the session could move to the background or
-                  // be told about.
-                  const timeoutBackgrounds = !background && canBackground && context.automation === undefined
+                  // be told about. A model that forbids backgrounding stops the command instead of continuing.
+                  const timeoutBackgrounds = canBackground && !stops && context.automation === undefined
                   return yield* Effect.gen(function* () {
                     const workingDirectory = yield* currentWorkingDirectory
                     // The same default `Shell.create` gives the hooks, so `prepare` can tell whether one moved it.
@@ -532,7 +555,11 @@ export const Plugin = {
                         timeout,
                         shell: yield* compatibleShell,
                         // The call in the transcript that started the command, so clients can tell whose it is.
-                        metadata: { sessionID: context.sessionID, callID: (yield* CodeModeTool.Parent) ?? context.id },
+                        metadata: {
+                          sessionID: context.sessionID,
+                          callID: (yield* CodeModeTool.Parent) ?? context.id,
+                          ...(background ? { background: true } : {}),
+                        },
                         waited: timeoutBackgrounds,
                         toolCall: {
                           sessionID: context.sessionID,
@@ -550,7 +577,7 @@ export const Plugin = {
                           finalTimeout = yield* restore(
                             Effect.raceFirst(prepare(invocation, context, { cwd, target }), stoppedBeforeStart),
                           )
-                          // A foreground timeout moves the command to the background instead of stopping it.
+                          // A direct foreground timeout moves the command to the background instead of stopping it.
                           if (timeoutBackgrounds) invocation.timeout = 0
                         }),
                     )
@@ -568,7 +595,6 @@ export const Plugin = {
                     const { job, settled } = yield* startJob(jobs, shell, {
                       sessionID: context.sessionID,
                       info,
-                      canBackground,
                       timeout: () => finalTimeout,
                     })
                     // Stopped while the command was starting: stop it now.
@@ -581,10 +607,8 @@ export const Plugin = {
                     }
 
                     const waiting = jobs.block({ id: job.id, sessionID: context.sessionID })
-                    // A model without background has no competing deadline: the command's own timeout stops it, and
-                    // its result settles the call.
                     const blocked =
-                      finalTimeout > 0 && canBackground
+                      timeoutBackgrounds && finalTimeout > 0
                         ? waiting.pipe(
                             Effect.timeoutOption(finalTimeout),
                             Effect.flatMap((result) =>
@@ -638,7 +662,7 @@ export const Plugin = {
                 Effect.map((output) => toolResult(output, finalTimeout)),
                 Effect.mapError(toolFailure(`Unable to execute command: ${input.command}`)),
               )
-              return yield* canBackground ? execute : foregroundCalls.withLock(context.sessionID)(execute)
+              return yield* canBackground ? effect : foregroundCalls.withLock(context.sessionID)(effect)
             }),
         })
       })
@@ -648,13 +672,13 @@ export const Plugin = {
       Effect.gen(function* () {
         const tool = event.tools[name]
         if (!tool) return
-        const foregroundOnly = (yield* Tool.RequestModel)?.foregroundOnly ?? (yield* backgroundDisabled(event.model))
-        tool.description = description(ShellSelect.name(yield* compatibleShell), !foregroundOnly)
+        const foregroundOnly = (yield* RequestModel)?.foregroundOnly ?? (yield* backgroundDisabled(event.model))
+        tool.description = description(ShellSelect.name(yield* compatibleShell), false, !foregroundOnly)
         if (!foregroundOnly) return
-        // The request's schema is a deep copy, so hiding the parameter cannot change the shared tool.
         const properties = isRecord(tool.input.properties) ? tool.input.properties : {}
         delete properties.background
-        if (isRecord(properties.timeout)) properties.timeout.description = timeoutDescription(DEFAULT_TIMEOUT_MS, false)
+        if (isRecord(properties.timeout))
+          properties.timeout.description = `Optional timeout in milliseconds (default ${DEFAULT_TIMEOUT_MS}). When it expires, the command is stopped.`
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)
