@@ -13,7 +13,7 @@ import { State } from "@opencode/core/state"
 import { CodeModeJob } from "@opencode/core/codemode/job"
 import { CodeModeTool } from "@opencode/core/codemode/tool"
 import { Tool } from "@opencode/core/tool"
-import type { Info } from "@opencode/schema/tool"
+import { durable, type Info } from "@opencode/schema/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { codeModeListings, executeTool, toolDefinitions, toolNodeReplacements } from "./lib/tool"
 import { Deferred, Effect, Exit, Fiber, Layer, Logger, Schema, SchemaGetter, SchemaIssue, Scope } from "effect"
@@ -721,6 +721,17 @@ describe("Tool", () => {
           options: { codemode: false },
         } as unknown as Info)
         editor.add({ ...make(), name: "boolean_input", input: true, options: { codemode: false } } as unknown as Info)
+        editor.add({
+          ...make(),
+          name: "durable_idempotent",
+          output: undefined,
+          options: { codemode: { idempotent: true } },
+          execute: durable({
+            start: ({ text }: { text: string }) => Effect.succeed({ text }),
+            wait: (data) => Effect.succeed({ content: data.text }),
+            cancel: () => Effect.void,
+          }),
+        })
         editor.add({ ...make(), name: "codemode" })
       })
 
@@ -739,6 +750,14 @@ describe("Tool", () => {
             name: "boolean_input",
             namespace: undefined,
             error: "Invalid tool definition boolean_input: input must be a schema",
+          },
+        ],
+        [
+          "Skipping invalid tool registration",
+          {
+            name: "durable_idempotent",
+            namespace: undefined,
+            error: "Invalid tool definition durable_idempotent: a durable execute can't also be idempotent",
           },
         ],
       ])
@@ -1475,7 +1494,12 @@ describe("Tool", () => {
       }
       yield* transform(service, { boom: failing }, { codemode: false })
 
-      const replacements: Array<{ readonly name: string; readonly make: (err: Tool.Error) => unknown; readonly expected: string; readonly metadata?: Record<string, unknown> }> = [
+      const replacements: Array<{
+        readonly name: string
+        readonly make: (err: Tool.Error) => unknown
+        readonly expected: string
+        readonly metadata?: Record<string, unknown>
+      }> = [
         {
           name: "object spread",
           make: (err) => ({ ...err, message: "redacted" }),
@@ -1580,6 +1604,41 @@ describe("Tool", () => {
         },
       })
       expect(result.output).toMatchObject({ output: JSON.stringify({ text: "structured" }) })
+    }),
+  )
+
+  it.effect("an automation's durable calls keep its call IDs", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      const hooks = yield* PluginHooks.Service
+      yield* transform(service, {
+        echo: make(),
+        wait: {
+          ...make(),
+          name: "wait",
+          output: undefined,
+          execute: durable({
+            start: ({ text }: { text: string }) => Effect.succeed({ text }),
+            wait: (data) => Effect.succeed({ content: data.text }),
+            cancel: () => Effect.void,
+          }),
+        },
+      })
+      const before: string[] = []
+      const after: string[] = []
+      yield* hooks.register("tool", "execute.before", (event) => Effect.sync(() => void before.push(event.id)))
+      yield* hooks.register("tool", "execute.after", (event) => Effect.sync(() => void after.push(event.id)))
+      const result = yield* service.check({
+        code: 'await tools.echo({ text: "a" }); return await tools.wait({ text: "b" })',
+        tools: ["echo", "wait"],
+        bindings: {},
+        policy: Permission.Policy.empty,
+        limits: {},
+        context: { sessionID, ...identity, progress: () => Effect.void },
+      })
+      expect(result).toMatchObject({ ok: true, value: "b" })
+      expect(before).toEqual(["call_msg_registry_0", "call_msg_registry_1"])
+      expect(after).toEqual(before)
     }),
   )
 

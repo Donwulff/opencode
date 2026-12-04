@@ -1,13 +1,6 @@
 export * as SessionStep from "./step.js"
 
-import {
-  AI,
-  AIError,
-  ContentPolicyError,
-  InvalidProviderOutputError,
-  isContextOverflow,
-  type ToolCall,
-} from "@opencode/ai/effect"
+import { AI, AIError, ContentPolicyError, InvalidProviderOutputError, type ToolCall } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
 import { Cause, Clock, Data, Deferred, Effect, Exit, Fiber, Option, Stream } from "effect"
 import { SessionError } from "@opencode/schema/session-error"
@@ -46,6 +39,8 @@ interface Input {
   readonly isLocationClosed: () => boolean
   /** Why the execution is being interrupted, once it is: `"user"` when someone stopped it. */
   readonly interruption?: () => "user" | "shutdown" | undefined
+  /** Records that the step is about to stop the execution itself, so it settles as that stop rather than teardown. */
+  readonly stopReason?: (reason: "user") => Effect.Effect<void>
   /** Whether this server is handing its process daemon over to the next one (see `PersistentPty.handoffPrepared`). */
   readonly handoffPrepared?: () => boolean
   readonly sessionID: SessionSchema.ID
@@ -98,7 +93,7 @@ export const make = Effect.gen(function* () {
       assistantMessageID: input.assistantMessageID,
       agent: input.agent,
       model: input.model.ref,
-      providerMetadataKey: input.model.model.route.providerMetadataKey ?? input.model.model.provider,
+      providerMetadataKey: input.model.model.api.metadataKey ?? input.model.model.provider,
       pendingSnapshot: Fiber.join(pendingStartSnapshot),
       started,
     })
@@ -130,6 +125,7 @@ export const make = Effect.gen(function* () {
         call,
         progress: (update) => publisher.progress(call.id, update),
         cancel: cancel.effect,
+        handoff: () => input.interruption?.() !== "user" && input.handoffPrepared?.() === true,
       })
     }
 
@@ -177,6 +173,8 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const stream = yield* restore(providerStream).pipe(Effect.exit)
         const streamFailure = Option.getOrUndefined(Exit.findErrorOption(stream))
+        const streamDefect =
+          Exit.isFailure(stream) && Cause.hasDies(stream.cause) ? Cause.squash(stream.cause) : undefined
         const streamInterrupted = Exit.hasInterrupts(stream)
         // Cancelled before the start snapshot existed: record nothing, as when the capture preceded the request.
         if (
@@ -189,7 +187,24 @@ export const make = Effect.gen(function* () {
         if (publisher.hasStarted()) yield* publisher.streamed()
         if (streamInterrupted) yield* stopTools
         const fibers = toolRuns.map((run) => run.fiber)
-        const joined = yield* restore(Fiber.awaitAll(fibers)).pipe(Effect.exit)
+        // Waiting for every tool hides a failure behind a sibling that keeps running, so a decline would leave the
+        // step waiting for that sibling instead of stopping it. Watch for the first failure and stop the rest.
+        const firstFailure =
+          fibers.length === 0
+            ? Effect.never
+            : Effect.raceAll(
+                fibers.map((fiber) =>
+                  Fiber.await(fiber).pipe(
+                    Effect.flatMap((exit) => (Exit.isFailure(exit) ? Effect.void : Effect.never)),
+                  ),
+                ),
+              )
+        const joined = yield* restore(
+          Effect.raceAll([
+            Fiber.awaitAll(fibers),
+            firstFailure.pipe(Effect.andThen(stopTools), Effect.andThen(Fiber.awaitAll(fibers))),
+          ]),
+        ).pipe(Effect.exit)
         if (!streamInterrupted && Exit.isFailure(joined)) yield* stopTools
         // Read each tool's exit once all have ended, so what they raised while stopping (a decline, a defect) counts.
         const exits = Exit.isSuccess(joined) ? joined.value : yield* Fiber.awaitAll(fibers)
@@ -207,7 +222,8 @@ export const make = Effect.gen(function* () {
 
         if (
           !publisher.record().outputStarted &&
-          isContextOverflow(streamFailure) &&
+          streamFailure instanceof AIError &&
+          streamFailure.details.kind === "context-overflow" &&
           (yield* restore(input.recoverOverflow))
         ) {
           yield* Effect.logWarning("provider rejected the request as too long; compacting", {
@@ -236,7 +252,11 @@ export const make = Effect.gen(function* () {
         const llmFailure =
           (streamFailure instanceof AIError ? streamFailure : undefined) ?? unknownFinish ?? contentFilterFailure
         const llmError =
-          contentFiltered ?? (llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined)
+          contentFiltered ??
+          (llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined) ??
+          // The publisher dies on an invariant violation in provider data, such as a repeated tool call id.
+          // Settle the assistant and its tools with that defect before the cause leaves the step.
+          (streamDefect !== undefined && recorded.outputStarted ? toSessionError(streamDefect) : undefined)
         const tokens = recorded.finish?.usage
         yield* Effect.annotateCurrentSpan({
           ...(firstOutputAt === undefined ? {} : { "opencode.llm.first_output_ms": firstOutputAt - started }),
@@ -259,13 +279,12 @@ export const make = Effect.gen(function* () {
         )
           return Outcome.RecoverFull()
         const retry =
-          llmFailure && llmError && !isContextOverflow(llmFailure)
+          llmFailure && llmError && llmFailure.details.kind !== "context-overflow"
             ? yield* restore(
                 input.retry(
                   llmFailure,
                   llmError,
-                  SessionRunnerRetry.isRetryable(llmFailure) ||
-                    (recorded.outputStarted && isInterruptedStream(llmFailure)),
+                  llmFailure.isRetryable || (recorded.outputStarted && isInterruptedStream(llmFailure)),
                 ),
               )
             : undefined
@@ -338,6 +357,8 @@ export const make = Effect.gen(function* () {
         if (Exit.isFailure(stream)) return yield* Effect.failCause(stream.cause)
         if (tools.declines.length > 0) {
           if (input.isLocationClosed()) return Outcome.Completed({ needsContinuation: true })
+          // A decline is the user stopping the turn, not a shutdown: it must release the claim, not resume on restart.
+          if (input.stopReason) yield* input.stopReason("user")
           return yield* Effect.interrupt
         }
         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)

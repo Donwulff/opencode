@@ -314,3 +314,31 @@ approval in `FileWrite.target`. Model-facing automation mutations and video
 generation also use the command guard, and the video tool checks reference URLs
 before handing them to a provider. Shell's per-model foreground setting applies
 to both native and Code Mode shell calls, with their respective default timeouts.
+
+## December 2026 merge lessons
+
+The merge to `428ec20575` makes Code Mode and shell calls durable when
+`full_codemode` is enabled. Preserve the Location config when launching or
+resuming a script and pass the fork's sandbox wrapper program to both the
+daemon and the refactored Environment spawn paths. Keep the command guard and
+audit before spawn. The foreground shell permit spans start and wait, and the
+ordinary session job cannot promote those commands. The server's existing
+restart recovery can move pending calls to background jobs.
+
+The AI runtime now exposes `model.api` in place of `model.route`. Keep the
+foreground inference queue keyed by the actual request endpoint and cache
+affinity, with the configured endpoint fallback for AI SDK providers. New
+sessions without a configured model can follow the latest unarchived top-level
+session across projects, subject to the effective Location model catalog.
+
+`full_codemode` and `home_memory` remain enabled by default on local and dev
+builds and disabled by default on releases. Full Code Mode now saves suspended
+scripts in the local cache and exposes a smaller catalog of pinned tools and
+namespaces. Home memory queues maintenance after a day when it finds recent
+conversation text. It can run from any active local Location and uses normal
+model selection for its archived session. Explicit model settings still take
+precedence over the new fallback. MCP reconnect and cached-tool behavior is now
+always enabled, so `-mcp_resilience` no longer switches it off.
+
+Keep the notification relay origin and callback path checks when integrating
+mobile push changes. Custom relay origins are supplied through server options.

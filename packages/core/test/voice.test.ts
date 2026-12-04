@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { RequestExecutor } from "@opencode/ai/route"
+import { RequestExecutor } from "@opencode/ai/internal"
 import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
 import { Flag } from "@opencode/core/flag"

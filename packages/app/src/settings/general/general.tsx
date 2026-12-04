@@ -284,9 +284,9 @@ export const SettingsGeneral: Component = () => {
 
   const smoothScrolling = createOptimisticSetting({
     source: () => (linux() && "getSmoothScrollingEnabled" in platform) || undefined,
-    initial: false,
+    initial: true,
     initialMeta: undefined,
-    load: async () => ({ value: (await platform.getSmoothScrollingEnabled?.()) ?? false, meta: undefined }),
+    load: async () => ({ value: (await platform.getSmoothScrollingEnabled?.()) ?? true, meta: undefined }),
     write: (checked) => platform.setSmoothScrollingEnabled?.(checked),
   })
 
@@ -305,17 +305,6 @@ export const SettingsGeneral: Component = () => {
         <Show when={!settings.general.newNavigation()}>
           <InterfaceModeSetting />
         </Show>
-        <SettingsRow
-          title={language.t("settings.general.row.sharedSidePanel.title")}
-          description={language.t("settings.general.row.sharedSidePanel.description")}
-        >
-          <div data-action="settings-shared-side-panel">
-            <Switch
-              checked={settings.general.sharedSidePanel()}
-              onChange={(checked) => settings.general.setSharedSidePanel(checked)}
-            />
-          </div>
-        </SettingsRow>
         <LanguageSetting />
 
         <WorkspaceDestinationSetting />
@@ -334,6 +323,18 @@ export const SettingsGeneral: Component = () => {
         </SettingsRow>
 
         <FollowUpBehaviorSetting />
+
+        <SettingsRow
+          title={language.t("settings.general.row.sharedSidePanel.title")}
+          description={language.t("settings.general.row.sharedSidePanel.description")}
+        >
+          <div data-action="settings-shared-side-panel">
+            <Switch
+              checked={settings.general.sharedSidePanel()}
+              onChange={(checked) => settings.general.setSharedSidePanel(checked)}
+            />
+          </div>
+        </SettingsRow>
 
         <QuestionSubmitKeySetting />
 
@@ -417,10 +418,11 @@ export const SettingsGeneral: Component = () => {
         </div>
       </div>
       <div class="settings-tab-body settings-tab-body--sectioned">
+        <GeneralSection />
+
         <Show when={settings.general.newNavigation()}>
           <NavigationSettingsSection />
         </Show>
-        <GeneralSection />
 
         <section class="settings-section" aria-label={language.t("settings.timeline.title")}>
           <h3 class="settings-section-title">{language.t("settings.timeline.title")}</h3>

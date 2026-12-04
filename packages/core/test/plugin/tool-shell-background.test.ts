@@ -8,6 +8,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { Location } from "@opencode/core/location"
 import { Provider } from "@opencode/core/provider"
+import { RipgrepBinary } from "@opencode/core/ripgrep/binary"
 import { Session } from "@opencode/core/session"
 import { Shell } from "@opencode/core/shell"
 import { ShellSelect } from "@opencode/core/shell/select"
@@ -25,7 +26,7 @@ import { PluginTestLayer } from "./fixture"
 const it = testEffect(
   Layer.merge(
     PluginTestLayer,
-    AppNodeBuilder.build(LayerNode.group([Shell.node, Shell.daemonNode, ShellSelect.node]), [
+    AppNodeBuilder.build(LayerNode.group([Shell.node, Shell.daemonNode, ShellSelect.node, RipgrepBinary.node]), [
       Global.node.replace(tempGlobalLayer),
       Location.node.replace(tempLocationLayer),
     ]),

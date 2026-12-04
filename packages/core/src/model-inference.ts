@@ -12,8 +12,8 @@ export const serialize =
   (model: ModelResolver.Resolved, request: LLMRequest) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
     if (!model.foregroundOnly || !request.affinity) return effect
-    const endpoint =
-      request.model.route.protocol === "ai-sdk" ? model.inferenceBaseURL : request.model.route.endpoint.baseURL
+    const baseURL = request.model.api.baseURL
+    const endpoint = typeof baseURL === "string" ? baseURL : model.inferenceBaseURL
     const backend = endpoint ? `endpoint:${endpoint.replace(/\/+$/, "")}` : `provider:${model.ref.providerID}`
     return requests.withLock(JSON.stringify([backend, request.affinity]))(effect)
   }
