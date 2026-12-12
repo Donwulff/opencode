@@ -211,7 +211,7 @@ Paths in this table are relative to `packages/core/src` unless qualified.
 | Shell                          | `shell.ts` must call `shell/sandbox.ts` before Environment spawn; tool/plugin/shell keeps command guard and post-approval audit                                                                                               |
 | Command restrictions           | `session/command.ts`, `session/prompt.ts`, Schema, inbox/projector and SessionStore preserve `command`; `file-write.ts` guards edit/write, and shell/patch/subagent/image-generation/artifact tools call `tool/command-guard.ts` |
 | Provenance                     | `provenance.ts`, `plugin/internal.ts`, tool execute hooks and current session event names                                                                                                                                     |
-| Other fork behavior            | Provider `system_prompt` in `plugin/provider-prompt.ts`, `plan_reminder` in `config/plugin/agent.ts`, prompt/review/learn commands, shared retry delay cap in `model-retry.ts` plus the post-plugin cap in `session/runner/retry.ts` |
+| Other fork behavior            | Provider `system_prompt` in `plugin/provider-prompt.ts`, prompt/review/learn commands, shared retry delay cap in `model-retry.ts` plus the post-plugin cap in `session/runner/retry.ts` |
 
 The [security analysis](../SECURITY-ANALYSIS.md) documents coverage limits. Neither
 URL hooks nor shell namespacing cover every V2 network/process path.
@@ -221,7 +221,9 @@ URL hooks nor shell namespacing cover every V2 network/process path.
 - The five model optimizers are upstream code. Register `ProviderPromptPlugin` once
   after them and before identity. Test an unknown model, replacement and append
   rules, and explicit agent system text. The generic `/prompt` command displays
-  configured inputs. It cannot show the complete rendered request.
+  configured inputs including the selected agent's instructions. It cannot show
+  the complete rendered request. Keep Plan on upstream defaults. For optional
+  guidance see [the agent transform](../FORK-CHANGES.md#optional-plan-guidance).
 - Keep provider restriction in the guarded post group. Autodiscovery stays a
   separate opt-in plugin. Check the combined catalog after configuration reload.
   Voice now receives `AIHttpClient` and wraps its actual request with

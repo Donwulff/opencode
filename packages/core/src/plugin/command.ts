@@ -51,7 +51,8 @@ export const Plugin = define({
                   model: session.model,
                   system: agent?.system,
                   provider: provider?.system_prompt,
-                  plan_reminder: agent?.plan_reminder,
+                  instructions:
+                    typeof agent?.instructions === "string" ? agent.instructions : agent?.instructions?.selected,
                 },
                 null,
                 2,

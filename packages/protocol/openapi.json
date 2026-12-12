@@ -19782,9 +19782,6 @@
           "system": {
             "type": "string"
           },
-          "plan_reminder": {
-            "type": "string"
-          },
           "instructions": {
             "anyOf": [
               {
@@ -21015,9 +21012,6 @@
             "additionalProperties": false
           },
           "system": {
-            "type": "string"
-          },
-          "plan_reminder": {
             "type": "string"
           },
           "description": {

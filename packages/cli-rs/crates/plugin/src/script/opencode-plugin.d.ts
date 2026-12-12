@@ -1039,7 +1039,6 @@ declare module "opencode:plugin" {
     model?: ModelRef
     request: ProviderRequest
     system?: string
-    plan_reminder?: string
     instructions?: string | {
       selected: string
       unselected: string
@@ -1335,7 +1334,6 @@ declare module "opencode:plugin" {
       body?: Record<string, unknown>
     }
     system?: string
-    plan_reminder?: string
     description?: string
     mode?: "subagent" | "primary" | "all"
     hidden?: boolean

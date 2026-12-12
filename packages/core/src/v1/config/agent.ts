@@ -17,8 +17,7 @@ const AgentSchema = Schema.StructWithRest(
     }),
     temperature: Schema.optional(Schema.Finite),
     top_p: Schema.optional(Schema.Finite),
-    plan_reminder: Schema.optional(Schema.String),
-  prompt: Schema.optional(Schema.String),
+    prompt: Schema.optional(Schema.String),
     tools: Schema.optional(ConfigPermissionV1.Entries(Schema.Boolean)).annotate({
       description: "@deprecated Use 'permission' field instead",
     }),

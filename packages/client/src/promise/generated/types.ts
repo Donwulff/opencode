@@ -2917,7 +2917,6 @@ export type ConfigEntry =
             model?: ConfigModelShort | { providerID: string; model: string; variant?: string }
             request?: { headers?: { [x: string]: string }; body?: { [x: string]: JsonValue } }
             system?: string
-            plan_reminder?: string
             description?: string
             mode?: "subagent" | "primary" | "all"
             hidden?: boolean
@@ -3266,7 +3265,6 @@ export type AgentInfo = {
   model?: ModelRef
   request: ProviderRequest
   system?: string
-  plan_reminder?: string
   instructions?: string | { selected: string; unselected: string }
   description?: string
   mode: "subagent" | "primary" | "all"

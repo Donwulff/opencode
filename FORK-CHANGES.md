@@ -12,7 +12,7 @@ what the controls protect. The older feature index below describes V1.
 | Audit and provenance | Audit records selected decisions. The opt-in provenance plugin records tool and session activity for later analysis. Keep the two streams separate and check storage, retention and preview settings where deployed. |
 | Local models | `providers.<id>.autodiscover` reads a compatible model list when a base URL is configured. Discovery infers defaults, so check the real model's context and tool support. The project llama-slot helper is optional and uses its own HTTP client. |
 | Foreground models | `settings.shell.background: false` keeps calls serial per session and stops timed-out commands. Inference sharing an endpoint and cache affinity queues through response consumption. This trades parallelism for predictable backend use. Restart recovery can still reattach a shell in the background. |
-| Prompt control | A provider's `system_prompt` overrides model templates. Explicit agent system text wins. The Plan agent's `plan_reminder` replaces its selected instructions while keeping its exit instructions. V2 substitutes `{plan}` or `{{plan}}` with the plan directory. |
+| Prompt control | A provider's `system_prompt` overrides model templates. Explicit agent system text wins. Plan uses upstream V2 instructions. See the optional customization below. |
 | Commands | `/prompt` reports configured values. `/review` is built in. `/learn` and `/provenance` are project commands. Delivered command metadata drives the guards. The TUI submits an exact registered command on acceptance. |
 | Retry and malformed tool calls | Keep upstream retry scheduling and the fork's 61-second provider hint and session override caps. Keep string enum repair and JSON hints for malformed names. Fixture results do not measure token savings or success rates on a particular model. |
 | Model picker and launcher | Retry a missing catalog on open, distinguish an empty workspace from pending discovery after sign-in, and preserve the launchers' mouse switches. The V2 resolver uses the TUI setting when the switch is absent. |
@@ -20,6 +20,32 @@ what the controls protect. The older feature index below describes V1.
 | Dispatcher | Keep orchestration outside the runtime. Use the Python fixtures and the isolated native batch smoke to check the actual server contract. Live queue state, provider performance and rollout are separate operational questions. |
 | Reading large files | V2 read returns `next` and accepts explicit offsets. This provides continuation without hidden per-file state. The V1 repeated-read cursor is absent. |
 | Case-insensitive glob | V2 glob uses ripgrep's `--glob`. The V1 `--iglob` behavior is absent. Restoring it would change match sets. Treat that as a separate compatibility decision. |
+
+### Optional Plan guidance
+
+Remove the fork's `plan_reminder` key from any remaining agent configs.
+V2 plans in chat by default and supplies the allowed directory when the user
+requests a file. It also tells the model when Plan mode ends. To add a workflow
+without replacing the model prompt or those instructions, put a server plugin
+in `.opencode/plugins/plan-guidance/index.ts` in projects that need it.
+
+```ts
+import { Plugin } from "@opencode/plugin"
+
+export default Plugin.define({
+  id: "plan-guidance",
+  async setup(ctx) {
+    await ctx.agent.transform((editor) => {
+      if (!editor.get("plan")) return
+      editor.update("plan", (agent) => {
+        if (typeof agent.instructions !== "object") return
+        agent.instructions.selected +=
+          "\n\nInspect the relevant code, clarify open questions, then outline trade-offs, steps and verification."
+      })
+    })
+  },
+})
+```
 
 ### Reducing future conflicts
 
@@ -304,14 +330,13 @@ Adds `--iglob` support to the glob tool so patterns can match files regardless o
 
 ### What it does
 
-Project-level prompt files in `.opencode/` customize agent behavior for this repo's specific workflows. `llama4.txt` enforces autonomous problem-solving and research discipline for Llama 4 models. `plan-reminder.txt` provides a detailed five-phase planning workflow for `/plan` mode. Provider-specific prompt overrides can also be set in `opencode.json`.
+Project-level prompt files in `.opencode/` customize agent behavior for this repo's specific workflows. `llama4.txt` enforces autonomous problem-solving and research discipline for Llama 4 models. Provider-specific prompt overrides can also be set in `opencode.json`.
 
 ### Key files
 
 | File | Role |
 |------|------|
 | `.opencode/llama4.txt` | System prompt for Llama 4: autonomous research, tool-first, step-by-step planning |
-| `.opencode/plan-reminder.txt` | `/plan` workflow: understand → design → review → finalize → execute |
 | `packages/opencode/src/session/prompt.ts` | Fork additions: `/prompt` command, provider prompt overrides |
 | `packages/opencode/src/config/config.ts` | `SecurityConfig` + `provenance` config schemas added to the config type |
 

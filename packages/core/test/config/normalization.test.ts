@@ -910,7 +910,6 @@ test("preserves fork security and provider settings through legacy normalization
     security: { mode: "strict", allow_local: false, audit_log_enabled: false },
     provenance: { enabled: true },
     provider: { local: { api: "http://localhost/v1", autodiscover: true, system_prompt: "Custom provider prompt" } },
-    agent: { plan: { plan_reminder: "Custom reminder" } },
   })
   expect(info.restrict_to_configured_providers).toBe(false)
   expect(info.security).toEqual({ mode: "strict", allow_local: false, audit_log_enabled: false })
@@ -920,7 +919,6 @@ test("preserves fork security and provider settings through legacy normalization
     system_prompt: "Custom provider prompt",
     settings: { baseURL: "http://localhost/v1" },
   })
-  expect(info.agents?.plan.plan_reminder).toBe("Custom reminder")
 })
 
 test("keeps shell settings on models under the legacy provider key", () => {
