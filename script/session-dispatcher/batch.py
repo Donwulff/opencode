@@ -14,6 +14,7 @@ import time
 from dispatch import MAX_TASK_TEXT_BYTES, Dispatcher, DispatchError, allowed_paths, digest, encoded, now, require
 from lifecycle import LEARNING_HISTORY_UNEXPLAINED, Lifecycle, snapshot_policy
 from dependencies import Dependencies, normalize
+from storage import storage_gate
 
 
 class QueueBusy(DispatchError):
@@ -373,6 +374,7 @@ class Batch:
             return pool["state"]
         if not pool["until_at"] or timestamp(pool["until_at"]) <= at:
             return "outside_window"
+        return storage_gate(self.d.path, name)
 
     def availability(self, name, at, *, _owner=None):
         reason = self.gate(name, at)
@@ -528,6 +530,7 @@ class Batch:
             dependency_blocked = any(row.get('dependencies') and any(item['state'] == 'blocked' for item in row['dependencies'])
                                      for row in pending)
             phase = ('running' if open_work else 'draining' if active else 'waiting' if waiting_dependencies
+                     else 'waiting' if any(reason.startswith('storage_') for reason in reasons.values() if reason)
                      else 'blocked' if held or dependency_blocked else 'waiting' if 'capacity' in reasons.values()
                      else 'paused' if pending else 'complete')
             return {**result, "phase": phase, "waiting": reasons}

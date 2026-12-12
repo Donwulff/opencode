@@ -34,6 +34,40 @@ class BatchTests(unittest.TestCase):
     def enqueue(self, task='doc-1', worker='worker'):
         return self.batch.enqueue(task, worker, 'Change pending to verified.', ['README.md'], self.policy)
 
+    def test_storage_pressure_waits_and_resumes_existing_queue(self):
+        self.enqueue()
+        db = self.dispatcher.path
+        policy = db.with_name(db.name + '.storage.json')
+        policy.write_text(json.dumps({'gpu': [{
+            'path': str(db.parent), 'min_bytes': 2**64, 'min_inodes': 0, 'mountpoint': False,
+        }]}))
+        result = self.batch.tick(self.at)
+        self.assertEqual(result['phase'], 'waiting')
+        self.assertTrue(result['waiting']['doc-1'].startswith('storage_bytes:'))
+        self.assertEqual(len(self.api.posts), 0)
+        policy.unlink()
+        self.batch.tick(self.at)
+        self.assertEqual(len(self.api.posts), 1)
+
+    def test_storage_inodes_close_admission_but_preserve_window_precedence(self):
+        db = self.dispatcher.path
+        policy = db.with_name(db.name + '.storage.json')
+        policy.write_text(json.dumps({'gpu': [{
+            'path': str(db.parent), 'min_bytes': 0, 'min_inodes': 2**64, 'mountpoint': False,
+        }]}))
+        self.assertTrue(self.batch.gate('gpu', self.at).startswith('storage_inodes:'))
+        self.assertEqual(self.batch.gate('gpu', self.at + timedelta(hours=2)), 'outside_window')
+
+    def test_invalid_storage_policy_and_unmounted_path_close_admission(self):
+        db = self.dispatcher.path
+        policy = db.with_name(db.name + '.storage.json')
+        policy.write_text('{')
+        self.assertEqual(self.batch.gate('gpu', self.at), 'storage_policy_unavailable')
+        policy.write_text(json.dumps({'gpu': [{
+            'path': str(db.parent / 'absent'), 'min_bytes': 0, 'min_inodes': 0, 'mountpoint': True,
+        }]}))
+        self.assertTrue(self.batch.gate('gpu', self.at).startswith('storage_path_unavailable:'))
+
     def test_pending_delivery_takes_capacity_before_older_planning_sweep(self):
         self.batch.enqueue('older-plan', 'worker', 'Plan the next work.',
                            ['README.md'], self.policy, purpose='planning')

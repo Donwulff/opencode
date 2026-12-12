@@ -881,6 +881,29 @@ continuations still require an open pool; waiting learning retains its existing
 bounded wait/skip policy. Once active units are accounted for, a closed window
 with pending work becomes `paused` and the runner exits.
 
+An optional private `LEDGER.storage.json` beside the ledger sets minimum
+available bytes and inodes by pool. Replace the file atomically when changing
+it. For example, `ledger.sqlite3.storage.json` can contain:
+
+```json
+{
+  "gpu": [
+    {"path": "/", "min_bytes": 34359738368, "min_inodes": 100000, "mountpoint": true}
+  ]
+}
+```
+
+List the writable filesystems used by the pool, including state, checkouts,
+builds, and scratch when they live on different devices. `mountpoint: true`
+also holds admission when a required filesystem is unmounted. Size the reserve
+for already admitted jobs to finish writing, plus journal and log growth.
+The existing pool and cutoff take precedence. Low space or a failed check
+holds new task, continuation, review, and learning admissions. The observer
+continues tracking existing sessions and the guard clears when space recovers
+within the authorized window. The tick's waiting reasons record the failing
+path and available bytes or inodes. The guard checks available filesystem
+space before admission and does not reserve or reclaim it.
+
 `run --seconds N` is a separate observer lifetime: choose it long enough to
 cover completion after the admission cutoff (maximum 86400 seconds). Reconciliation
 and polling make no model calls. Review retains the existing medium default and
