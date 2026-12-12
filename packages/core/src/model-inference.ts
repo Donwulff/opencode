@@ -13,7 +13,7 @@ export const serialize =
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> => {
     if (!model.foregroundOnly || !request.affinity) return effect
     const baseURL = request.model.api.baseURL
-    const endpoint = typeof baseURL === "string" ? baseURL : model.inferenceBaseURL
+    const endpoint = model.inferenceBaseURL ?? (typeof baseURL === "string" ? baseURL : undefined)
     const backend = endpoint ? `endpoint:${endpoint.replace(/\/+$/, "")}` : `provider:${model.ref.providerID}`
     return requests.withLock(JSON.stringify([backend, request.affinity]))(effect)
   }

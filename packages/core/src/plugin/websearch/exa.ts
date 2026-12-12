@@ -1,10 +1,6 @@
 export * as WebSearchExa from "./exa.js"
 
-import { define } from "@opencode/plugin/effect/plugin"
-import { Effect, Option, Schema, Scope } from "effect"
-import { Config } from "../../config.js"
-import { Security } from "../../util/security.js"
-import { HttpClient } from "effect/http"
+import { Effect, Schema } from "effect"
 import { WebSearchMcp } from "./mcp.js"
 import { WebSearchProvider } from "./provider.js"
 
@@ -15,42 +11,25 @@ const McpInput = Schema.Struct({
   numResults: Schema.Number.pipe(Schema.optional),
 })
 
-const McpOutput = Schema.Struct({
-  content: Schema.Array(
-    Schema.Struct({
-      type: Schema.Literal("text"),
-      text: Schema.String,
-      _meta: Schema.Struct({ searchTime: Schema.Number }).pipe(Schema.optional),
+export const Plugin = WebSearchProvider.definePlugin({
+  endpoint,
+  id: "exa",
+  name: "Exa",
+  env: "EXA_API_KEY",
+  execute: (input, credential, http) =>
+    Effect.gen(function* () {
+      const url = new URL(endpoint)
+      if (credential?.type === "key") url.searchParams.set("exaApiKey", credential.key)
+      const result = yield* WebSearchMcp.call(
+        http,
+        url.toString(),
+        "web_search_exa",
+        { input: McpInput, output: WebSearchMcp.TextOutput },
+        { query: input.query, numResults: 8 },
+      )
+      const content = result?.content.find((item) => item.text)
+      return content ? parseResults(content.text) : []
     }),
-  ),
-})
-
-export const Plugin = define<HttpClient.HttpClient | Scope.Scope>({
-  id: "opencode.websearch.exa",
-  effect: Effect.fn("WebSearchExa.Plugin")(function* (ctx) {
-    const http = yield* HttpClient.HttpClient
-    const config = Option.getOrUndefined(yield* Effect.serviceOption(Config.Service))
-    yield* WebSearchProvider.register(ctx, {
-      id: "exa",
-      name: "Exa",
-      env: "EXA_API_KEY",
-      execute: (input, credential) =>
-        Effect.gen(function* () {
-          yield* Security.assertUrl(config, endpoint, "websearch")
-          const url = new URL(endpoint)
-          if (credential?.type === "key") url.searchParams.set("exaApiKey", credential.key)
-          const result = yield* WebSearchMcp.call(
-            http,
-            url.toString(),
-            "web_search_exa",
-            { input: McpInput, output: McpOutput },
-            { query: input.query, numResults: 8 },
-          )
-          const content = result?.content.find((item) => item.text)
-          return content ? parseResults(content.text) : []
-        }),
-    })
-  }),
 })
 
 function parseResults(text: string) {

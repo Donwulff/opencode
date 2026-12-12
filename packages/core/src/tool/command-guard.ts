@@ -15,6 +15,11 @@ export const make = Effect.fn("CommandGuard.make")(function* () {
     return message?.type === "user" ? message.command : undefined
   })
   return {
+    crossSession: Effect.fn("CommandGuard.crossSession")(function* (sessionID: Session.ID) {
+      const kind = yield* command(sessionID)
+      if (kind === "review" || kind === "learn")
+        return yield* new ToolFailure({ message: `The /${kind} command cannot create or prompt sessions.` })
+    }),
     artifact: Effect.fn("CommandGuard.artifact")(function* (sessionID: Session.ID) {
       const kind = yield* command(sessionID)
       if (kind === "review" || kind === "learn")

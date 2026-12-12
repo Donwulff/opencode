@@ -86,13 +86,12 @@ it.effect("hides background from a model that forbids it and leaves other models
 
     // The registered schema advertises background; the hook hides it per model.
     expect(advertised).toMatchObject({ properties: { background: { type: "boolean" } } })
-    expect(advertised).toMatchObject({
+    expect(structuredClone(advertised)).toMatchObject({
       properties: {
         timeout: {
           type: "integer",
           minimum: 0,
-          description:
-            "Optional timeout in milliseconds (default 120000). When it expires, a foreground command moves to the background and a background command is stopped.",
+          description: expect.stringContaining("capped at 600000"),
         },
       },
     })
@@ -133,14 +132,7 @@ it.effect("hides background from a model that forbids it and leaves other models
       const kept = event(modelRef)
       yield* hooks.trigger("session", "context", kept)
       expect(kept.tools.shell.input).toHaveProperty("properties.background")
-      expect(kept.tools.shell.input).toMatchObject({
-        properties: {
-          timeout: {
-            description:
-              "Optional timeout in milliseconds (default 120000). When it expires, a foreground command moves to the background and a background command is stopped.",
-          },
-        },
-      })
+      expect(kept.tools.shell.input).toEqual(advertised)
       expect(kept.tools.shell.description).toContain("Commands still running after their timeout move to the background.")
       expect(kept.tools.shell.description).toContain("Background commands return immediately")
     }

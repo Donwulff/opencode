@@ -9,6 +9,16 @@ import { CommandMap, Definitions } from "../src/config/v1/keybind"
 
 const decodeInfo = Schema.decodeUnknownSync(Info)
 
+test("launcher mouse switches override the TUI setting only for explicit 0 or 1", () => {
+  const mouse = (value: string | undefined, mouse?: boolean) =>
+    resolve({ mouse }, { terminalSuspend: true, environment: { OPENCODE_DISABLE_MOUSE: value } }).mouse
+  expect(mouse("1", true)).toBe(false)
+  expect(mouse("0", false)).toBe(true)
+  expect(mouse(undefined, false)).toBe(false)
+  expect(mouse(undefined)).toBe(true)
+  expect(mouse("invalid", true)).toBe(true)
+})
+
 test("validates the explicit diff source defaults", () => {
   for (const source of ["branch", "committed", "working", "turn"] as const) {
     expect(decodeInfo({ diffs: { source } })).toEqual({ diffs: { source } })

@@ -20,7 +20,7 @@ configuration. Runtime code moved out of the former `packages/opencode` monolith
 | SDK composition                                        | `packages/sdk`                 |
 
 See [V2 contracts](v2/README.md) and the
-[migration guide](../services/www/src/docs/content/migrate-v1.mdx). Code under
+[migration guide](../services/site/src/docs/content/migrate-v1.mdx). Code under
 `core/src/v1` is compatibility code, not the active V1 runtime. A filename containing
 `v2` by itself is not evidence that a fork hook remains active.
 
@@ -65,8 +65,16 @@ Client may use Schema/Protocol but not Core/Server; SDK composes the layers.
    regenerate from the merged source, including cleanly merged upstream changes:
 
    ```sh
+   rustfmt --version
+   (cd packages/protocol && bun run generate)
    (cd packages/client && bun run generate)
    ```
+
+   Protocol also generates the API skill. Client generation can exit successfully
+   while skipping Rust when rustfmt is missing. Check for the Rust endpoint count,
+   inspect `packages/cli-rs` including plugin declarations and compatibility code,
+   and run both packages’ `bun run check:generated` after staging. Check hand-written
+   Rust constructors when adding fields, including the inbox row conversion.
 
    Do not hand-edit generated client files or use the retired
    `packages/sdk/js/src/v2/gen` workflow. A conflict in generated types is resolved
@@ -88,24 +96,36 @@ Client may use Schema/Protocol but not Core/Server; SDK composes the layers.
    absent upstream can be intentional. New network/spawn routes need security
    review even if they merged cleanly.
 
+   After staging, run `python3 script/merge-audit.py` from the repository root.
+   It compares the index to both heads and their merge base. Missing upstream
+   paths, unresolved entries and unstaged package edits fail the check. Review
+   every reported customization that disappeared or moved. A retained file can
+   still lose one hook. After committing, use `python3 script/merge-audit.py HEAD^1 HEAD^2`
+   with the same index to repeat the comparison.
+
 6. Sweep tracked source for markers, then run the canonical checks and focused tests:
 
-   ```sh
+   ```bash
    git grep -n -E '^(<<<<<<< |=======|>>>>>>> )' -- '*.ts' '*.tsx' '*.md' '*.json' '*.jsonc' '*.sh'
    bun run check
-   (cd packages/core && bun run script/test.ts \
-     test/instruction-discovery.test.ts test/plugin/websearch.test.ts test/voice.test.ts \
-     test/network-policy.test.ts test/audit.test.ts test/skill-discovery.test.ts \
-     test/tool-webfetch.test.ts test/plugin/provider-restrict.test.ts \
-     test/tool-image-generate.test.ts \
-     test/tool-execute.test.ts test/artifact.test.ts \
-     test/plugin/provider-autodiscover.test.ts test/provenance.test.ts \
-     test/config/normalization.test.ts test/config/config.test.ts test/config/reload.test.ts \
-     test/session-prompt.test.ts test/session-projector.test.ts \
-     test/session-runner-retry.test.ts test/model-retry.test.ts \
-     test/session-title.test.ts test/session-compaction.test.ts \
-     test/plugin/provider-opencode.test.ts test/usage-limits.test.ts \
-     test/models.test.ts test/plugin/models-dev.test.ts)
+   bun run lint:changed "$merge_ours"
+   (cd packages/core && bun run typecheck:tsc)
+   # Bash, after staging. Exercise the fork delta plus unchanged upstream callers.
+   (
+     cd packages/core || exit 1
+     mapfile -d '' tests < <(git diff --cached --relative --no-renames --diff-filter=AM \
+       --name-only -z "$merge_upstream" -- 'test/*.test.ts')
+     (( ${#tests[@]} )) || exit 1
+     bun run script/test.ts "${tests[@]}" \
+       test/effect/keyed-mutex.test.ts test/plugin/home-memory.test.ts \
+       test/codemode.test.ts test/codemode-execute-options.test.ts \
+       test/session-title.test.ts test/model-resolver.test.ts test/usage-limits.test.ts \
+       test/plugin/models-dev.test.ts test/config/reload.test.ts test/command.test.ts
+   )
+   (cd packages/tui && bun run test test/config-v2.test.tsx test/component/dialog-model.test.tsx \
+     test/prompt-autocomplete-mount.test.tsx test/prompt/autocomplete.test.ts test/cli/cmd/tui/model-options.test.ts)
+   (cd packages/server && bun run test test/media.test.ts test/session-form.test.ts \
+     test/push-routes.test.ts test/session-shell.test.ts test/shell-machine-cwd.test.ts)
    ```
 
    Review marker matches: some fixtures intentionally contain markers. Run changed
@@ -183,7 +203,7 @@ Paths in this table are relative to `packages/core/src` unless qualified.
 | Instructions                   | `config/plugin/instruction.ts`; preserve upstream glob/home-path handling, watchers, explicit sources, and reload caching; check policy before fetch and evict denied cached content                                          |
 | Skills                         | `config/plugin/skill.ts` passes security into `skill/discovery.ts` for catalog and file downloads                                                                                                                             |
 | Console Library                | `plugin/provider/opencode.ts` checks skill bundle URLs against the latest Location config before shared-cache reads and downloads, rejects redirects, and sanitizes inline instructions                                        |
-| Search                         | All five `plugin/websearch/*` providers plus Console-hosted search in `plugin/provider/opencode.ts`; TinyFish must check before initialize as well as search                                                                  |
+| Search                         | Five providers declare endpoints to `plugin/websearch/provider.ts` before execution, including TinyFish initialization. Console search has its own gate in `plugin/provider/opencode.ts`                                                                  |
 | Fetch                          | `tool/plugin/webfetch.ts` checks before I/O and sanitizes output; `tool/plugin/image-generate.ts` checks reference URLs before download; `codemode/fetch.ts` checks the latest Location policy before permission/transport    |
 | Voice                          | `voice.ts` gates OpenAI, OpenCode-hosted GPT-Live, xAI, and Gemini Live setup requests with Location config; do not rely on provider registry filtering                                                                       |
 | Provider restriction/discovery | `plugin/provider/restrict.ts`, `plugin/provider/autodiscover.ts`, and registrations in `plugin/internal.ts`; restriction remains guarded against plugin removal                                                               |
@@ -191,10 +211,46 @@ Paths in this table are relative to `packages/core/src` unless qualified.
 | Shell                          | `shell.ts` must call `shell/sandbox.ts` before Environment spawn; tool/plugin/shell keeps command guard and post-approval audit                                                                                               |
 | Command restrictions           | `session/command.ts`, `session/prompt.ts`, Schema, inbox/projector and SessionStore preserve `command`; `file-write.ts` guards edit/write, and shell/patch/subagent/image-generation/artifact tools call `tool/command-guard.ts` |
 | Provenance                     | `provenance.ts`, `plugin/internal.ts`, tool execute hooks and current session event names                                                                                                                                     |
-| Other fork behavior            | Provider `system_prompt` in `plugin/optimize.ts`, agent `plan_reminder` in config/plan plugins, debug/review/learn commands, shared retry delay cap in `model-retry.ts` plus the post-plugin cap in `session/runner/retry.ts` |
+| Other fork behavior            | Provider `system_prompt` in `plugin/provider-prompt.ts`, `plan_reminder` in `config/plugin/agent.ts`, prompt/review/learn commands, shared retry delay cap in `model-retry.ts` plus the post-plugin cap in `session/runner/retry.ts` |
 
 The [security analysis](../SECURITY-ANALYSIS.md) documents coverage limits. Neither
 URL hooks nor shell namespacing cover every V2 network/process path.
+
+## Current merge boundaries at `8f354321a5`
+
+- The five model optimizers are upstream code. Register `ProviderPromptPlugin` once
+  after them and before identity. Test an unknown model, replacement and append
+  rules, and explicit agent system text. The generic `/prompt` command displays
+  configured inputs. It cannot show the complete rendered request.
+- Keep provider restriction in the guarded post group. Autodiscovery stays a
+  separate opt-in plugin. Check the combined catalog after configuration reload.
+  Voice now receives `AIHttpClient` and wraps its actual request with
+  `HttpClient.transform`. The old request executor has gone away.
+- Keep command metadata in Schema, admission and projection. Apply the guard at
+  the common operation before doing work, including directory-backed artifact
+  publication and the caller shared by both cross-session tools. Update the
+  unattended deny list in `automation/code.ts` using Code Mode's qualified names.
+- Preserve config in `CodeModeTool.create` and `check`, including the shared
+  execution context used for durable runs. Retain the run ID, handoff, direct
+  offers and REPL services. Check initial and redirected URLs in both fetch paths.
+  The REPL stores bindings in SQLite. Home memory is a separate plugin with a
+  shared files workspace and daily maintenance. Test both independently.
+- Keep foreground decisions with request preparation, job promotion and shell
+  start/wait. The direct upstream ten-minute cap is a wait before backgrounding.
+  A foreground-only direct call stops at its requested timeout instead. Code Mode
+  timeouts stop the command. The new flag permits up to two hours. Reattachment
+  after restart remains a separate behavior. Keep the inference lock around
+  stream consumption. AI SDK routes need the configured backend because their
+  API URL is synthetic.
+- The model picker has one `emptyView`. Check the timed sign-in spinner, an empty
+  catalog and a missing catalog separately. The launcher passes mouse switches
+  to V2 `config/index.tsx` through `OPENCODE_DISABLE_MOUSE`.
+- Check dispatcher compatibility with `python3 native_smoke.py --batch` from
+  `script/session-dispatcher` using its isolated server and fixture provider.
+  This complements the Python fixtures. It does not exercise a live deployment.
+
+The dated sections below record earlier migrations. Current callers and tests
+take precedence over superseded API names and coverage notes.
 
 ## October 2026 merge lessons
 

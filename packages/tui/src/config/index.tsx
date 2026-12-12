@@ -148,6 +148,9 @@ export const Info = Schema.Struct({
       image_preview: Schema.optional(Schema.Boolean).annotate({
         description: "Show image attachment previews above the prompt input",
       }),
+      hints: Schema.optional(Schema.Boolean).annotate({
+        description: "Show the agent and command palette shortcut hints under the prompt input",
+      }),
     }),
   ).annotate({ description: "Prompt input behavior" }),
   session: Schema.optional(
@@ -295,6 +298,7 @@ export function resolve(
 ): Resolved {
   const tabsMode = input.tabs?.mode ?? (input.tabs?.enabled === undefined ? "auto" : input.tabs.enabled ? "on" : "off")
   const environment = options.environment ?? process.env
+  const disableMouse = environment.OPENCODE_DISABLE_MOUSE
   const keybinds: TuiKeybind.KeybindOverrides = { ...input.keybinds }
   if (!options.terminalSuspend) {
     keybinds["terminal.suspend"] = "none"
@@ -319,7 +323,7 @@ export function resolve(
       bindingDefaults: TuiKeybind.bindingDefaults(),
     }),
     leader: { timeout: input.leader?.timeout ?? 2000 },
-    mouse: input.mouse ?? true,
+    mouse: disableMouse === "1" ? false : disableMouse === "0" ? true : (input.mouse ?? true),
     cursor: {
       style: input.cursor?.style ?? "block",
       blinking: input.cursor?.blinking ?? true,

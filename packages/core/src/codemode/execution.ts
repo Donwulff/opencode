@@ -7,5 +7,5 @@ import type { Config } from "../config.js"
 /** The `execute` call a Code Mode program runs under, so extensions can act for its session like a tool does. */
 export class Service extends Context.Service<
   Service,
-  ToolContext & { readonly config?: Config.Interface; signal: AbortSignal }
+  ToolContext & { readonly config?: Config.Interface; signal: AbortSignal; runID?: string }
 >()("@opencode/CodeModeExecution") {}

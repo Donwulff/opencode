@@ -1,9 +1,13 @@
 export * as WebSearchProvider from "./provider.js"
 
+import { define } from "@opencode/plugin/effect/plugin"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { Credential } from "@opencode/schema/credential"
 import type { WebSearch } from "@opencode/schema/websearch"
-import { Effect } from "effect"
+import { Config } from "../../config.js"
+import { Security } from "../../util/security.js"
+import { Effect, Option, Scope } from "effect"
+import { HttpClient } from "effect/http"
 
 /** Registers a web search provider backed by an API key integration with the same ID and name. */
 export const register = Effect.fn("WebSearchProvider.register")(function* (
@@ -42,3 +46,33 @@ export const register = Effect.fn("WebSearchProvider.register")(function* (
     })
   })
 })
+
+/** Defines a built-in HTTP-backed web search provider plugin. */
+export const definePlugin = (provider: {
+  readonly endpoint: string
+  readonly id: string
+  readonly name: string
+  readonly env: string
+  readonly execute: (
+    input: WebSearch.ProviderInput,
+    credential: Credential.Value | undefined,
+    http: HttpClient.HttpClient,
+    ctx: Context,
+  ) => Effect.Effect<readonly WebSearch.Result[], unknown>
+}) =>
+  define<HttpClient.HttpClient | Scope.Scope>({
+    id: `opencode.websearch.${provider.id}`,
+    effect: Effect.fn(`WebSearch.${provider.id}`)(function* (ctx) {
+      const http = yield* HttpClient.HttpClient
+      const config = Option.getOrUndefined(yield* Effect.serviceOption(Config.Service))
+      yield* register(ctx, {
+        id: provider.id,
+        name: provider.name,
+        env: provider.env,
+        execute: (input, credential) =>
+          Security.assertUrl(config, provider.endpoint, "websearch").pipe(
+            Effect.andThen(() => provider.execute(input, credential, http, ctx)),
+          ),
+      })
+    }),
+  })

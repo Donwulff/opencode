@@ -174,13 +174,13 @@ describe("WriteTool", () => {
             yield* Effect.promise(() => fs.writeFile(existing, "before"))
             const permission = yield* Permission.Service
             const services = yield* CodeModeTool.services
-            const codeMode = CodeModeTool.create(
-              { tools: new Map() },
-              { full: true, agents: false },
-              () => Effect.die("The program calls no tools."),
+            const codeMode = CodeModeTool.create({
+              inventory: { tools: new Map() },
+              mode: { full: true, agents: false },
+              executeTool: () => Effect.die("The program calls no tools."),
               permission,
               services,
-            )
+            })
             const result = yield* codeMode.execute(
               {
                 code: `const file = Bun.file("existing.txt")

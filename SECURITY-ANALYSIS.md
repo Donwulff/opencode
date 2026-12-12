@@ -38,7 +38,7 @@ Paths below are relative to `packages/core/src` unless stated otherwise.
 | Provider discovery        | `plugin/provider/autodiscover.ts` checks the model-list endpoint before requesting it                                           | Discovery protection is distinct from model inference transport.                                                                                                                       |
 | Provider availability     | `plugin/provider/restrict.ts` disables unconfigured providers when requested and checks provider `settings.baseURL`             | Providers without that setting, model-specific endpoint overrides, and arbitrary transport calls are not comprehensively covered. This is a registry filter, not a network firewall.   |
 | Model catalog refresh     | Config registers the `models-dev.ts` guard; it honors URL policy and `models_dev_enabled`                                       | The guard is process-global, installed by Location config; last registration wins. Startup before registration and multiple Locations are not a strong isolation boundary.             |
-| Voice session setup       | `voice.ts` wraps the request executor with `Security.assertUrl` for the actual setup URL                                        | Covers OpenAI, OpenCode-hosted GPT-Live, xAI, and Gemini Live setup. Subsequent client media/WebSocket traffic is outside the server's URL checker.                                    |
+| Voice session setup       | `voice.ts` wraps the AI HTTP client with `Security.assertUrl` for the actual setup URL                                        | Covers OpenAI, OpenCode-hosted GPT-Live, xAI, and Gemini Live setup. Subsequent client media/WebSocket traffic is outside the server's URL checker.                                    |
 | Shell network namespace   | `shell.ts` calls `ShellSandbox.command` before spawning                                                                         | Linux only, opt-in, and limited to callers of `Shell.Service`. See below.                                                                                                              |
 | `/review` and `/learn`    | `tool/command-guard.ts` reads the latest delivered user message's command from `SessionStore`                                   | Guards are command-specific and blocklist-based, not a general read-only sandbox.                                                                                                      |
 | Managed security config   | `config.ts` loads managed settings after project and inline settings; consumers use `Config.latest`                             | Managed configuration must actually be present and enabled. Permissions have their own ordering rules.                                                                                 |
@@ -51,7 +51,9 @@ enforces the guard for edit/write and Code Mode file mutations, including writes
 and deletes through a BunFile previously opened for reading. Shell, patch,
 subagent, media generation, artifact and automation tools call the guard directly.
 Both commands block image and video generation, artifact mutations, and automation
-mutations. Artifact and automation reads remain available.
+mutations. Both also block the session tools that create independent sessions or
+send them prompts. Unattended Code Mode automations exclude these two tools
+as well. Artifact and automation reads remain available.
 Patch resolution checks both source and move destination. `/learn` permits file
 edits only when the target basename is
 `AGENTS.md` and forbids subagents through both the subagent tool and Code Mode's `agent()`.
@@ -155,6 +157,12 @@ egress boundary. The voice and Console-search gates above check those specific
 setup/query paths; they do not retrofit every existing AI request. Console
 configuration polling and usage-limit reads are also direct HTTP paths outside
 these URL gates.
+
+Identity discovery and token exchange, gateway integrations, artifact provider
+uploads and the optional project llama-slot tool are separate outbound paths.
+The five built-in HTTP search providers check their declared endpoint at the
+shared registration helper before provider execution. This check covers the
+initial endpoint. It does not impose a universal transport policy.
 
 Mobile push posts encrypted notifications to the built-in relay origins for
 registered devices. Registration validates the callback origin and path, and the

@@ -1,11 +1,45 @@
 # Fork Changes: donwulff/opencode
 
-This document tracks all changes this fork adds on top of upstream `opencode`.
-Updated against: `upstream/dev` as of 2026-05-02.
+## OpenCode 2 review at upstream `8f354321a5`
 
-To regenerate the file list: `git diff upstream/dev...dev --stat`
+Start with [the merge guide](specs/merging-upstream.md) for active callers and
+repeatable checks. Use [the coverage notes](SECURITY-ANALYSIS.md) when deciding
+what the controls protect. The older feature index below describes V1.
 
----
+| Capability | Current purpose and limits |
+| --- | --- |
+| URL checks, provider restrictions and shell isolation | Keep policy decisions close to the operation. Shared search registration covers five built-ins. Console search and Voice have separate transports. Optional Linux shell isolation covers Shell service launches. These controls do not establish deployment-wide network isolation. |
+| Audit and provenance | Audit records selected decisions. The opt-in provenance plugin records tool and session activity for later analysis. Keep the two streams separate and check storage, retention and preview settings where deployed. |
+| Local models | `providers.<id>.autodiscover` reads a compatible model list when a base URL is configured. Discovery infers defaults, so check the real model's context and tool support. The project llama-slot helper is optional and uses its own HTTP client. |
+| Foreground models | `settings.shell.background: false` keeps calls serial per session and stops timed-out commands. Inference sharing an endpoint and cache affinity queues through response consumption. This trades parallelism for predictable backend use. Restart recovery can still reattach a shell in the background. |
+| Prompt control | A provider's `system_prompt` overrides model templates. Explicit agent system text wins. The Plan agent's `plan_reminder` replaces its selected instructions while keeping its exit instructions. V2 substitutes `{plan}` or `{{plan}}` with the plan directory. |
+| Commands | `/prompt` reports configured values. `/review` is built in. `/learn` and `/provenance` are project commands. Delivered command metadata drives the guards. The TUI submits an exact registered command on acceptance. |
+| Retry and malformed tool calls | Keep upstream retry scheduling and the fork's 61-second provider hint and session override caps. Keep string enum repair and JSON hints for malformed names. Fixture results do not measure token savings or success rates on a particular model. |
+| Model picker and launcher | Retry a missing catalog on open, distinguish an empty workspace from pending discovery after sign-in, and preserve the launchers' mouse switches. The V2 resolver uses the TUI setting when the switch is absent. |
+| Code Mode and memory | Retain upstream durable execution, REPL and home memory. A REPL carries bindings within one session. Home memory deliberately spans projects and can send recent conversation text to a maintenance model. Review routing before enabling it for mixed-trust projects. |
+| Dispatcher | Keep orchestration outside the runtime. Use the Python fixtures and the isolated native batch smoke to check the actual server contract. Live queue state, provider performance and rollout are separate operational questions. |
+| Reading large files | V2 read returns `next` and accepts explicit offsets. This provides continuation without hidden per-file state. The V1 repeated-read cursor is absent. |
+| Case-insensitive glob | V2 glob uses ripgrep's `--glob`. The V1 `--iglob` behavior is absent. Restoring it would change match sets. Treat that as a separate compatibility decision. |
+
+### Reducing future conflicts
+
+Keep optional behavior in registered plugins when the hook owns all the data it
+needs. Provider prompt overrides now run once per relevant event instead of
+inside every model optimizer. Search providers each declare their endpoint and
+share one pre-execution check. Keep config normalization, durable command fields,
+write authorization and job ownership in their owning layers. Plugin activation
+is asynchronous, so an optional plugin cannot guarantee enforcement there.
+
+The next useful extraction is the shell timeout decision. Cover the matrix of
+direct, Code Mode, automation and foreground-only calls before moving the pure
+calculation out of the launch path. Keep the permit and cleanup with the durable
+job lifecycle. For the picker, share the catalog retry and empty-state handling
+only if both views keep their distinct sign-in and free-model behavior.
+
+## V1 archive from 2026-05-02
+
+The following statuses, examples, merge advice and SDK paths are historical.
+Use the V2 guide above for current work.
 
 ## Ownership Boundary
 
@@ -47,7 +81,7 @@ The upstreaming split for security-related product changes is documented in:
 
 ---
 
-## Feature Index
+## Historical V1 feature index
 
 | # | Feature | Status | Config key | Key files |
 |---|---------|--------|------------|-----------|
@@ -424,7 +458,7 @@ Two small generic hardenings to make less-capable models (Qwen3-class, local Lla
 
 ---
 
-## Merge Conflict Hotspots
+## Historical V1 merge conflict hotspots
 
 Files that conflict on (nearly) every upstream sync:
 
@@ -439,7 +473,7 @@ See `CLAUDE.md` § "Fork-Specific Notes" for detailed resolution strategies and 
 
 ---
 
-## SDK Snapshot
+## Historical V1 SDK snapshot
 
 `packages/sdk/js/openapi.json` (12 000+ lines) is a snapshot of the OpenAPI spec captured at a point in time. It is **not** auto-generated on build from this repo; it was committed manually. If the upstream API changes significantly, this will diverge. The generated client files under `packages/sdk/js/src/v2/gen/` are also snapshots.
 

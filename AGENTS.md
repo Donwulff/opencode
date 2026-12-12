@@ -1,4 +1,5 @@
-- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit generated client files directly.
+- After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client` (it also regenerates the Rust client's API files in `packages/cli-rs`, which needs `rustfmt`). Do not edit generated client files directly.
+- Keep `@opencode/ai` (`packages/ai`) and `opencode-ai` (`packages/ai-rs`) in sync at all times; see `packages/ai/AGENTS.md` and `packages/ai-rs/AGENTS.md`.
 - Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk` composes Client, Core, and Server.
 - This repository does not use Changesets. Do not add `.changeset` files; follow the existing release workflow instead.
 - ALWAYS USE PARALLEL TOOLS WHEN APPLICABLE.
@@ -6,6 +7,7 @@
 - If `CLAUDE.md` and `CLAUDE-MERGE.md` are present in the working tree, read them — they hold fork-specific build, merge, and security guidance not in this file. Especially relevant before resolving any `upstream/dev` merge conflict.
 - The V2 fork hook inventory and merge checks live in `specs/merging-upstream.md`; current security coverage and limits live in `SECURITY-ANALYSIS.md`. Preserve active callers and plugin registrations, not just compatibility code under `core/src/v1`.
 - After any `upstream/dev` merge, run `bun install` **before** `bun run check`, then audit renames/adds (`git diff <our-merge-head> <upstream-head> --diff-filter=RA --name-status -- packages/`) before committing. Silent rename-misses do not surface as conflict markers and have shipped broken merges before.
+- Once resolutions are staged, run `python3 script/merge-audit.py`. Review destinations that differ from upstream and former fork paths now identical to it. Run the fork test selection in `specs/merging-upstream.md`. `FORK-CHANGES.md` separates current V2 behavior from historical V1 notes.
 - A merge that changes `package.json`/`bun.lock` or adds a workspace package leaves `node_modules` stale, and one unresolved module then cascades into dozens of misleading `TS7006: implicitly has an 'any' type` errors in files that are themselves correct. If typecheck reports `TS2307: Cannot find module '@opencode-ai/…'`, suspect a missing `bun install` before suspecting the merge resolution. Also check where the specifier actually resolves — some `@opencode-ai/*` names are vendored tarballs (`file:` deps), not the workspace package of the same name.
 - Prefer automation: execute requested actions without confirmation unless blocked by missing info or safety/irreversibility.
 - For upstreaming local security work later, follow `specs/security-upstream-playbook.md` (design issue first, then split into small PRs).

@@ -1,8 +1,7 @@
 import { expect } from "bun:test"
-import { RequestExecutor } from "@opencode/ai/internal"
+import { AIHttpClient } from "@opencode/core/effect/app-node-platform"
 import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
-import { Flag } from "@opencode/core/flag"
 import { Integration } from "@opencode/core/integration"
 import { Model } from "@opencode/core/model"
 import { ModelsDev } from "@opencode/core/models-dev"
@@ -147,7 +146,7 @@ const start = (
             modelsDev,
             mockModels(models),
             mockIntegration((id) => connections[id] ?? [], resolveCredential),
-            RequestExecutor.layer.pipe(
+            Layer.effect(AIHttpClient, Effect.service(HttpClient.HttpClient)).pipe(
               Layer.provide(
                 Layer.succeed(
                   HttpClient.HttpClient,
@@ -309,7 +308,10 @@ it.effect("lists voice models with availability and default without resolving cr
                 modelsDev,
                 mockModels(),
                 mockIntegration((id) => connections[id] ?? []),
-                Layer.mock(RequestExecutor.Service, {}),
+                Layer.succeed(
+                  AIHttpClient,
+                  HttpClient.make(() => Effect.die("Unexpected HTTP request")),
+                ),
               ),
             ),
           ),
@@ -429,7 +431,10 @@ it.effect("offers hosted GPT-Live only while its config leaves it on, at the URL
                 modelsDev,
                 mockModels(models),
                 mockIntegration((id) => (id === "opencode" ? opencode.opencode : [])),
-                Layer.mock(RequestExecutor.Service, {}),
+                Layer.succeed(
+                  AIHttpClient,
+                  HttpClient.make(() => Effect.die("Unexpected HTTP request")),
+                ),
               ),
             ),
           ),
@@ -445,38 +450,5 @@ it.effect("offers hosted GPT-Live only while its config leaves it on, at the URL
     expect(yield* list([...others, dev])).toEqual(["gpt-live-1"])
     yield* start("gpt-live-1", opencode, requests, undefined, [...others, dev])
     expect(requests.map((req) => req.url)).toEqual(["https://console.dev.example/inference/openai/v1/live/sessions"])
-  }),
-)
-
-it.effect("reads models.dev with the active model_speeds flag instead of decoding a second catalog", () =>
-  Effect.gen(function* () {
-    const requested: (boolean | undefined)[] = []
-    const spy = Layer.succeed(
-      ModelsDev.Service,
-      ModelsDev.Service.of({
-        get: (speeds) =>
-          Effect.sync(() => {
-            requested.push(speeds)
-            return []
-          }),
-        refresh: () => Effect.void,
-      }),
-    )
-    yield* Effect.flatMap(Voice.Service, (voice) => voice.models()).pipe(
-      Effect.provide(
-        Voice.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              spy,
-              Flag.testLayer([], { overrides: "model_speeds" }),
-              mockModels([]),
-              mockIntegration(() => []),
-              Layer.mock(RequestExecutor.Service, {}),
-            ),
-          ),
-        ),
-      ),
-    )
-    expect(requested).toEqual([true])
   }),
 )

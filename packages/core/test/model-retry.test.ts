@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { AIError, ProviderInternalError, RateLimitError } from "@opencode/ai/effect"
+import { AIError } from "@opencode/ai/effect"
 import { ModelRetry } from "@opencode/core/model-retry"
 import { Effect } from "effect"
 import { it } from "./lib/effect"
@@ -9,8 +9,8 @@ it.effect("caps provider retry hints at 61 seconds for shared model calls", () =
     const decide = yield* ModelRetry.policy
     yield* Effect.forEach(
       [
-        new RateLimitError({ message: "retry later", retryAfterMs: 3_600_000 }),
-        new ProviderInternalError({ message: "retry later", retryAfterMs: 3_600_000 }),
+        new AIError.RateLimit({ message: "retry later", retryAfterMs: 3_600_000 }),
+        new AIError.Provider({ problem: "internal", message: "retry later", retryAfterMs: 3_600_000 }),
       ],
       (reason) =>
         Effect.gen(function* () {
