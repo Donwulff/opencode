@@ -246,7 +246,10 @@ URL hooks nor shell namespacing cover every V2 network/process path.
   API URL is synthetic.
 - The model picker has one `emptyView`. Check the timed sign-in spinner, an empty
   catalog and a missing catalog separately. The launcher passes mouse switches
-  to V2 `config/index.tsx` through `OPENCODE_DISABLE_MOUSE`.
+  to V2 `config/index.tsx` through `OPENCODE_DISABLE_MOUSE`. Check both
+  launchers with no flag and no variable set. They must leave the variable
+  unset so V2 honors the TUI setting (on by default). Check `--mouse` and
+  `--no-mouse` against opposite environment values as well.
 - Check dispatcher compatibility with `python3 native_smoke.py --batch` from
   `script/session-dispatcher` using its isolated server and fixture provider.
   This complements the Python fixtures. It does not exercise a live deployment.

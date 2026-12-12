@@ -36,8 +36,12 @@ Wrapper options:
   --snapshot-interval N  Auto-snapshot interval in seconds (default: 300).
   --snapshot-only        Create a snapshot and exit.
   --mouse                Enable mouse support (OPENCODE_DISABLE_MOUSE=0).
-  --no-mouse             Disable mouse support (OPENCODE_DISABLE_MOUSE=1, default).
+  --no-mouse             Disable mouse support (OPENCODE_DISABLE_MOUSE=1).
   --help                 Show this help.
+
+Mouse capture follows the TUI setting (on by default) unless overridden by
+OPENCODE_DISABLE_MOUSE or a flag above. Flags take precedence.
+In many terminals, hold Shift while dragging to select text for copying.
 
 Environment overrides:
   OPENCODE_SAFE_ALLOW_GIT_DESTRUCTIVE=1
@@ -76,7 +80,6 @@ use_guard=1
 use_snapshot_loop=1
 snapshot_interval=300
 snapshot_only=0
-disable_mouse="${OPENCODE_DISABLE_MOUSE:-1}"
 declare -a opencode_args=()
 
 while (($#)); do
@@ -111,11 +114,11 @@ while (($#)); do
       shift
       ;;
     --mouse)
-      disable_mouse=0
+      export OPENCODE_DISABLE_MOUSE=0
       shift
       ;;
     --no-mouse)
-      disable_mouse=1
+      export OPENCODE_DISABLE_MOUSE=1
       shift
       ;;
     --help|-h)
@@ -263,4 +266,4 @@ EOF
 fi
 
 echo "Launching OpenCode..."
-OPENCODE_DISABLE_MOUSE="$disable_mouse" "$binary" "${opencode_args[@]}"
+"$binary" "${opencode_args[@]}"
