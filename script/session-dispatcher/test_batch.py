@@ -9,7 +9,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from dispatch import Dispatcher, DispatchError, encoded
+from dispatch import Dispatcher, DispatchError, encoded, identity
 from batch import Batch
 from recovery import Recovery
 import test_lifecycle
@@ -402,6 +402,38 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
         self.batch.defer_idle('doc-1','Keep effects held',effects_through=terminal)
         self.assertIsNone(self.batch.availability('gpu',self.at))
+        self.api.append(sid,'session.execution.started')
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
+    def test_moved_session_deferral_preserves_hold_and_rechecks_capacity(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        sid = 'ses_fixture'
+        self.api.finish(sid, terminal=None)
+        self.api.append(sid,'session.inbox.enqueued',inboxID='move',item={'type':'move'})
+        self.api.append(sid,'session.inbox.delivered',inboxID='move')
+        location = {'directory': str(self.root / 'moved')}
+        self.api.sessions[sid]['info']['location'] = location
+        move = self.api.append(sid,'session.moved',location=location)
+        self.batch.tick(self.at)
+        original = self.dispatcher.task('doc-1')
+        self.assertEqual(original['hazard'],'Session placement/model/agent drift')
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+        with self.assertRaisesRegex(DispatchError,'successful terminal'):
+            self.batch.defer_idle('doc-1','Moved fixture',moved_through=move['durable']['seq'])
+
+        terminal = self.api.append(sid,'session.execution.succeeded')['durable']['seq']
+        self.api.sessions[sid]['info']['location'] = {'directory': str(self.root / 'unexpected')}
+        with self.assertRaisesRegex(DispatchError,'binding differs'):
+            self.batch.defer_idle('doc-1','Moved fixture',moved_through=terminal)
+        self.api.sessions[sid]['info']['location'] = location
+        result = self.batch.defer_idle('doc-1','Moved fixture',moved_through=terminal)
+        self.assertEqual(result['queue_state'],'blocked')
+        self.assertEqual(self.dispatcher.task('doc-1'),original)
+        self.assertEqual(self.life.unit('doc-1')['stage'],'needs_review')
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        with self.assertRaisesRegex(DispatchError,'reserves'):
+            self.dispatcher.check_lease(identity(str(self.repo)))
         self.api.append(sid,'session.execution.started')
         self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
 

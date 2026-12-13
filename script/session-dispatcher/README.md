@@ -847,6 +847,16 @@ It checks the retained events against the already reconciled prefix and keeps
 the exact held task cursor, hazard, worktree lease and review requirement.
 Tool effects still require review. Future activity restores the reservation.
 
+For an unreconciled placement hold, `defer-idle --moved-through CURSOR`
+accepts one exact retained session move followed by a successful native
+terminal event. The original task admission and the move request must match
+their deliveries, the current directory must match the move, and agent,
+model, project and session identity must match the original registration.
+Use it to release the inference reservation after confirming the session
+is idle and has no competing continuation. Its task, queue hold, cursor,
+worktree lease and effects review remain recorded. New activity restores
+the execution reservation.
+
 Queue states: the runner processes `pending` (admission), `active` (observation)
 and `continuing` (handoff) rows each tick. Holds and admission/recovery errors
 are scoped to their assignment and dependent tasks. Independent work continues
