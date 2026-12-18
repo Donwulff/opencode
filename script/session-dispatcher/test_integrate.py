@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from dispatch import Dispatcher, DispatchError, encoded
+from dispatch import Dispatcher, DispatchError, encoded, git, identity
 from integrate import Integration, archive_record
 from lifecycle import Lifecycle
 import review
@@ -86,7 +86,7 @@ class IntegrationTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch('review.shutil.which', return_value='/fixture/codex'):
             return review.run(self.dispatcher, key, planned, runner=runner, escalate=escalate)
 
-    def test_automatic_archive_preserves_history_and_checks_exact_review_and_bytes(self):
+    def evidence(self):
         task = 'record-1'
         directory = 'integration/'+task
         record = self.repo/directory
@@ -110,6 +110,57 @@ class IntegrationTests(unittest.TestCase):
             self.gate.archive(task,self.target,branch,case)
         self.assertEqual(self.target_git('rev-parse','HEAD'),self.target_base)
         case['result']['issues'] = []
+        return task, directory, source, branch, case, content
+
+    def test_scratch_failure_never_reserves_target(self):
+        task, _, _, branch, case, _ = self.evidence()
+        with patch('integrate.archive_tree',side_effect=DispatchError('index full')):
+            with self.assertRaisesRegex(DispatchError,'index full'):
+                self.gate.archive(task,self.target,branch,case)
+        self.dispatcher.check_lease(identity(self.target))
+        self.assertEqual(self.target_git('rev-parse','HEAD'),self.target_base)
+        self.assertEqual(self.gate.archive(task,self.target,branch,case)['stage'],'merged')
+
+    def test_legacy_index_failure_requires_exact_replay_and_no_effect(self):
+        task, directory, source, branch, case, _ = self.evidence()
+        # Simulate the legacy failure after intent, before any commit was produced.
+        def fail(repo, *args):
+            if args[0]=='commit-tree':
+                raise DispatchError('Evidence archive index operation failed')
+            return git(repo,*args)
+        with patch('integrate.git',side_effect=fail):
+            failed = self.gate.archive(task,self.target,branch,case)
+        self.assertEqual(failed['stage'],'uncertain')
+        iid = failed['id']
+        saved = self.gate.item(iid)
+        tree = self.git('rev-parse',source+'^{tree}')
+        def recover(expected=tree):
+            return self.gate.defer_index_failure(iid,self.target,branch,expected,'Operator checked index failure')
+        with self.assertRaises(DispatchError):
+            self.gate.defer(iid,'ordinary deferral')
+        with self.assertRaisesRegex(DispatchError,'replay tree'):
+            recover('0'*40)
+        self.gate.save(iid,'uncertain',snapshot={**saved['snapshot'],'commit':source})
+        with self.assertRaisesRegex(DispatchError,'uncommitted'):
+            recover()
+        self.gate.save(iid,'uncertain',snapshot=saved['snapshot'])
+        with self.assertRaisesRegex(DispatchError,'reserves'):
+            self.dispatcher.check_lease(identity(self.target))
+        self.target_git('commit','--allow-empty','-m','Independent progress')
+        head = self.target_git('rev-parse','HEAD')
+        deferred = recover()
+        self.assertEqual(deferred['stage'],'deferred')
+        self.assertEqual(deferred['receipt']['issue'],failed['receipt']['issue'])
+        self.assertFalse(deferred['qualification_approved'])
+        self.dispatcher.check_lease(identity(self.target))
+        with self.assertRaises(DispatchError):
+            recover()
+        self.assertEqual(self.gate.archive(task,self.target,branch,case)['stage'],'deferred')
+        self.assertEqual(self.target_git('rev-parse','HEAD'),head)
+        self.assertFalse((self.target/directory).exists())
+
+    def test_automatic_archive_preserves_history_and_checks_exact_review_and_bytes(self):
+        task, directory, source, branch, case, content = self.evidence()
         self.git('commit','--allow-empty','-m','Later independent work')
         later = self.git('rev-parse','HEAD')
         (self.repo/'local-progress.txt').write_text('Ongoing local work.\n')

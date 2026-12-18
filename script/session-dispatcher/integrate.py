@@ -67,6 +67,23 @@ def archive_record(repo, task_id, base, task_tip, final_tip, planning):
     return directory, files
 
 
+def archive_tree(target, head, directory, source):
+    """Build the tree before reserving a merge. No ref or real index is changed."""
+    with tempfile.TemporaryDirectory(prefix='dispatcher-archive-', dir=target['git_dir']) as scratch:
+        def index(*args):
+            try:
+                result = subprocess.run(['git','-C',target['worktree'],*args],capture_output=True,
+                                        env={**os.environ,'GIT_INDEX_FILE':str(Path(scratch)/'index')},timeout=120)
+            except subprocess.TimeoutExpired as error:
+                raise DispatchError('Evidence archive '+args[0]+' timed out') from error
+            require(result.returncode==0, 'Evidence archive '+args[0]+' failed: '+
+                    result.stderr.decode(errors='replace').strip()[:160])
+            return result.stdout.decode().strip()
+        index('read-tree',head)
+        index('read-tree','--prefix='+directory+'/',source+':'+directory)
+        return index('write-tree')
+
+
 class Integration:
     def __init__(self, dispatcher, *, initialize=True):
         self.d = dispatcher
@@ -299,33 +316,38 @@ class Integration:
         except (DispatchError,OSError,subprocess.TimeoutExpired) as error:
             return self.public(self.save(item['id'],'uncertain',receipt={'issue':str(error),'automatic_retry':False}))
 
+    def archive_inputs(self, task_id, target_root, target_ref):
+        task = self.d.task(task_id)
+        unit = self.life.unit(task_id)
+        source = json.loads(task['registry'])
+        target = identity(target_root)
+        require(not target['status'] and target['common']==source['common']
+                and target['worktree']!=source['worktree'], 'Archive target is not the clean pinned branch')
+        require(target['branch']==target_ref, 'Archive target branch changed')
+        self.target_available(target, task)
+        require(not any((Path(target['git_dir']) / name).exists() for name in
+                ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')),
+                'An unfinished Git operation requires reconciliation')
+        require(task['state']=='verified' and unit['stage']=='ready',
+                'Archive requires verified task and accounted learning')
+        proof = json.loads(task['verification'])
+        tip = unit['detail']['final_commit']
+        require(proof['kind']=='git_scope' and proof['base']==source['head']
+                and tip==(unit['detail'].get('learning_commit') or proof['commit'])
+                and all(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', value)
+                        for value in (proof['base'], proof['commit'], tip))
+                and git(target_root, 'rev-parse', proof['commit']+'^{tree}').decode().strip()==proof['tree'],
+                'Frozen archive receipt disagrees with Git')
+        for older, newer in ((proof['base'], proof['commit']), (proof['commit'], tip)):
+            require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',older,newer],
+                    capture_output=True).returncode==0, 'Frozen archive receipt ancestry disagrees')
+        iid = 'archive_'+digest([task_id,tip,target['branch']])[:32]
+        return task, target, proof, tip, iid
+
     def archive(self, task_id, target_root, target_ref, case=None, *, planning=False):
         """Archive an approved evidence record. Never accept a release prerequisite."""
         with self.lock():
-            task = self.d.task(task_id)
-            unit = self.life.unit(task_id)
-            source = json.loads(task['registry'])
-            target = identity(target_root)
-            require(target['branch']==target_ref and not target['status'] and target['common']==source['common']
-                    and target['worktree']!=source['worktree'], 'Archive target is not the clean pinned branch')
-            self.target_available(target, task)
-            require(not any((Path(target['git_dir']) / name).exists() for name in
-                    ('MERGE_HEAD','CHERRY_PICK_HEAD','REVERT_HEAD','rebase-merge','rebase-apply','sequencer')),
-                    'An unfinished Git operation requires reconciliation')
-            require(task['state']=='verified' and unit['stage']=='ready',
-                    'Archive requires verified task and accounted learning')
-            proof = json.loads(task['verification'])
-            tip = unit['detail']['final_commit']
-            require(proof['kind']=='git_scope' and proof['base']==source['head']
-                    and tip==(unit['detail'].get('learning_commit') or proof['commit'])
-                    and all(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', value)
-                            for value in (proof['base'], proof['commit'], tip))
-                    and git(target_root, 'rev-parse', proof['commit']+'^{tree}').decode().strip()==proof['tree'],
-                    'Frozen archive receipt disagrees with Git')
-            for older, newer in ((proof['base'], proof['commit']), (proof['commit'], tip)):
-                require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',older,newer],
-                        capture_output=True).returncode==0, 'Frozen archive receipt ancestry disagrees')
-            iid = 'archive_'+digest([task_id,tip,target_ref])[:32]
+            task, target, proof, tip, iid = self.archive_inputs(task_id,target_root,target_ref)
             previous = self.d.db.execute('SELECT stage FROM integration WHERE id=?',(iid,)).fetchone()
             if previous:
                 item = self.item(iid)
@@ -361,21 +383,13 @@ class Integration:
             directory, files = archive_record(target_root,task_id,proof['base'],proof['commit'],tip,planning)
             require(not os.path.lexists(Path(target_root)/directory)
                     and not git(target_root,'ls-tree',target['head'],'--',directory), 'Evidence path already exists')
+            tree = archive_tree(target,target['head'],directory,proof['commit'])
             snapshot = {'source':tip,'target':target['head'],'directory':directory,
                         'files':files,'review':review_pin,'purpose':'evidence_archive'}
             self.d.db.execute("INSERT INTO integration VALUES (?,?,?,?,?,?,'merging',?,NULL,NULL,?,?)",
                     (iid,task_id,encoded({'kind':'evidence_archive'}),task['worktree'],task['branch_key'],
                      target['worktree'],encoded(snapshot),now(),now()))
             try:
-                with tempfile.TemporaryDirectory(prefix='dispatcher-archive-') as scratch:
-                    def index(*args):
-                        result=subprocess.run(['git','-C',target_root,*args],capture_output=True,
-                                              env={**os.environ,'GIT_INDEX_FILE':str(Path(scratch)/'index')},timeout=120)
-                        require(result.returncode==0,'Evidence archive index operation failed')
-                        return result.stdout.decode().strip()
-                    index('read-tree',target['head'])
-                    index('read-tree','--prefix='+directory+'/',proof['commit']+':'+directory)
-                    tree=index('write-tree')
                 commit=git(target_root,'commit-tree',tree,'-p',target['head'],'-p',tip,'-m',
                            'Archive verified delivery '+task_id+'\n\nOpenCode-Integration: '+iid).decode().strip()
                 snapshot.update(commit=commit,tree=tree)
@@ -393,6 +407,41 @@ class Integration:
         return {'commit':snapshot['commit'],'source_tip':snapshot['source'],'target_before':snapshot['target'],
                 'tree':snapshot['tree'],'task_id':task_id,'verified_at':now(),'review':snapshot['review'],
                 'qualification_approved':False}
+
+    def defer_index_failure(self, iid, target_root, target_ref, expected_tree, reason):
+        """Reconcile only a legacy scratch-index failure before commit creation."""
+        from coordinator import lock
+        require(reason.strip(), 'Record a reason for releasing the reservation')
+        with lock(self.d.path), self.lock(), self.d.atomic():
+            item = self.item(iid)
+            saved = item['snapshot']
+            require(item['stage']=='uncertain' and item['request']=={'kind':'evidence_archive'}
+                    and item['approval'] is None and item['receipt']=={
+                        'issue':'Evidence archive index operation failed','automatic_retry':False}
+                    and isinstance(saved,dict) and set(saved)=={'purpose','directory','files','source','target','review'}
+                    and saved['purpose']=='evidence_archive' and saved['review'],
+                    'Only an uncommitted evidence archive index failure can be deferred')
+            task, target, proof, tip, key = self.archive_inputs(item['task_id'],target_root,target_ref)
+            before = saved['target']
+            require(key==iid and tip==saved['source'] and item['target']==target['worktree']
+                    and all(item[k]==task[k] for k in ('worktree','branch_key'))
+                    and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',before), 'Archive identity changed')
+            for older,newer,code in ((proof['base'],before,0),(before,target['head'],0),(tip,target['head'],1)):
+                require(subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',older,newer],
+                        capture_output=True).returncode==code, 'Unexpected archive ancestry')
+            directory, files = archive_record(target_root,task['id'],proof['base'],proof['commit'],tip,False)
+            require(directory==saved['directory'] and files==saved['files'], 'Archive contents changed')
+            require(not os.path.lexists(Path(target_root)/directory)
+                    and not git(target_root,'ls-tree',before,'--',directory)
+                    and not git(target_root,'log','--full-history','-1','--format=%H',before+'..'+target['head'],'--',directory)
+                    and not git(target_root,'log','--all','--fixed-strings','--grep=OpenCode-Integration: '+iid,
+                                '-1','--format=%H'), 'Possible archive effect requires review')
+            tree = archive_tree(target,before,directory,proof['commit'])
+            require(tree==expected_tree, 'Archive replay tree differs from expected tree')
+            require(identity(target_root)==target, 'Target changed during reconciliation')
+            receipt = {**item['receipt'],'reason':reason,'resolution':'deferred_before_commit',
+                       'target_checked':target['head'],'replayed_tree':tree,'qualification_approved':False}
+            return self.public(self.save(iid,'deferred',receipt=receipt))
 
     def defer(self, integration_id, reason):
         require(reason.strip(),'Record a reason for deferring this unit')
@@ -438,6 +487,10 @@ def main():
     enroll.add_argument('--model', default=review.DEFAULT_MODEL)
     enroll.add_argument('--evidence', required=True)
     enroll.add_argument('--risk', choices=sorted(review.RISKS), action='append', default=[])
+    recover = commands.add_parser('defer-index-failure')
+    recover.add_argument('integration_id')
+    for field in ('target','target-ref','expected-tree','reason'):
+        recover.add_argument('--'+field, required=True)
     for name in ('status','advance','review','approve','defer','watch'):
         sub = commands.add_parser(name)
         sub.add_argument('integration_id', nargs='+' if name == 'watch' else None)
@@ -458,11 +511,13 @@ def main():
     dispatcher = None
     try:
         dispatcher = Dispatcher(args.db)
-        gate = Integration(dispatcher, initialize=args.command != 'status')
+        gate = Integration(dispatcher, initialize=args.command not in ('status','defer-index-failure'))
         if args.command == 'enroll':
             result = gate.enroll(args.task_id, args.target, args.model, args.risk, Path(args.evidence).read_text())
         elif args.command == 'approve':
             result = gate.approve(args.integration_id, args.accept_risk)
+        elif args.command == 'defer-index-failure':
+            result = gate.defer_index_failure(args.integration_id,args.target,args.target_ref,args.expected_tree,args.reason)
         elif args.command == 'defer':
             result = gate.defer(args.integration_id, args.reason)
         elif args.command == 'status':

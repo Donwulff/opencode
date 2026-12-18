@@ -1152,6 +1152,20 @@ Git preserves the original task and learning ancestry. The target retains its
 existing guidance and the archive receipt grants no qualification or prerequisite
 approval. Uncertain merge effects remain held. Continuous shadow mode accepts
 `max_cases: null` to use the configured admission window and capacity.
+Scratch index construction runs in the target Git directory before merge
+reservation. A failed preflight holds that delivery for the tick. For a legacy
+`Evidence archive index operation failed` reservation only, an authorized
+operator can run the following after independently replaying the frozen tree.
+
+```sh
+python3 integrate.py --db "$db" defer-index-failure "$id" --target "$repo" \
+  --target-ref "$ref" --expected-tree "$tree" --reason "$reason"
+```
+
+This checks the original receipt, inputs, ancestry, history and replay under
+lock. It preserves the failure and defers the archive without retry or approval.
+An existing commit intent or any uncertain merge still requires manual review.
+
 Delivery prompts specify the exact manifest and follow-up schemas before task
 data. The canonical manifest uses a `files` mapping of all committed siblings
 except itself; external artifacts have separate path/byte/hash receipts. The
