@@ -102,6 +102,15 @@ class CoordinatorTests(unittest.TestCase):
         self.coordinator.tick(at=self.at)
         e = self.coordinator.state['entries'][0]
         self.assertEqual(e['stage'], 'started')
+        prompt = e['input'][0]['text']
+        self.assertIn(e['handoff'], prompt)
+        self.assertIn(str(self.ledger), prompt)
+        self.assertIn('Account for every verified delivery', prompt)
+        self.assertIn('while workers run', prompt)
+        self.assertIn('whether a further coordinator turn is scheduled', prompt)
+        self.assertIn('until your independent reference is frozen', prompt)
+        self.assertIn('worktree_guard.py', prompt)
+        self.assertNotIn('$escalate_command', prompt)
         value = json.loads(Path(e['handoff']).read_text())
         self.assertEqual(value['target']['commit'], base)
         self.assertEqual(value['units'][0]['final_commit'], commit)

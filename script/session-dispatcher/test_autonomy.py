@@ -606,6 +606,27 @@ class AutonomyTests(unittest.TestCase):
         self.assertNotIn('artifact-sha256.json', prompt)
         self.assertIn('artifact-sha256.json', self.auto.prompt(self.item(), 'delivery-1', 'operator-policy'))
 
+    def test_generated_prompts_follow_assigned_inputs_and_retention(self):
+        self.managed_options()
+        item = dict(self.item(), kind='offline', references=['selection.md'])
+        for source in ('planner', 'operator-policy'):
+            text = self.auto.prompt(item, 'auto-example', source)
+            instructions, data = text.split('Operator-policy-bound task data:', 1)
+            self.assertEqual(json.loads(data)['references'], ['selection.md'])
+            self.assertNotIn('Read AGENTS.md and HANDOVER.md', instructions)
+            self.assertIn('reference_origins', instructions)
+            self.assertIn('Preserve failed output and exit before retrying', instructions)
+            self.assertIn('routine offline successes', instructions)
+            self.assertIn('OpenCode-Task: auto-example', instructions)
+            self.assertIn('only for the specific context needed', instructions)
+            if source == 'planner':
+                self.assertIn('pinned planning input as the active roadmap', instructions)
+                self.assertIn('Make no implementation changes', instructions)
+                self.assertNotIn('artifact-sha256.json', instructions)
+            else:
+                self.assertIn('artifact-sha256.json', instructions)
+                self.assertIn('each original task with its exact tip', instructions)
+
     def test_prompt_distinguishes_queued_intake_from_deferred_dispatch(self):
         self.auto.add(self.item(), 'operator-policy')
         self.auto.tick()
