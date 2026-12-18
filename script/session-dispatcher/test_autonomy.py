@@ -45,6 +45,109 @@ class AutonomyTests(unittest.TestCase):
                 'objective':'Implement the concrete missing regression fixture with retained offline proof.',
                 'references':['README.md'],'dependencies':dependencies or []}
 
+    def managed_options(self):
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture')
+        self.git('config','dispatcher.planningInput','selection.md')
+        self.git('config','extensions.worktreeConfig','true')
+        self.git('config','dispatcher.compactOffline','true')
+        self.auto = Autonomy(self.dispatcher, self.c, activity=lambda root: True)
+
+    def test_selection_reuses_empty_plan_across_unrelated_receipts(self):
+        self.managed_options()
+        (self.repo/'selection.md').write_text('Active selection')
+        self.git('add','selection.md')
+        self.git('commit','-m','Selection')
+        self.c['reuse_only'] = True
+        snapshot = {'tasks':[], 'ready_receipts':[]}
+        with patch.object(self.auto, 'worker', return_value=None), patch('autonomy.report', return_value=snapshot):
+            self.auto.tick()
+            row = self.dispatcher.db.execute("SELECT * FROM autonomy_item WHERE source='planner'").fetchone()
+            self.assertEqual(json.loads(row['payload'])['references'], ['selection.md'])
+            self.assertEqual(json.loads(row['detail'])['reference_origins']['selection.md'], self.git('rev-parse','HEAD'))
+            self.auto.save(row['key'], 'completed', {})
+            (self.repo/'HANDOVER.md').write_text('Historical receipt')
+            self.git('commit','-am','Bookkeeping')
+            snapshot['ready_receipts'].append(dict(task_id='unrelated', purpose='delivery',
+                                                   final_commit=self.git('rev-parse','HEAD'),verified_delivery=True))
+            self.auto.tick()
+            self.assertEqual(self.dispatcher.db.execute('SELECT count(*) FROM autonomy_item').fetchone()[0],1)
+            (self.repo/'selection.md').write_text('New decision')
+            self.git('commit','-am','Updated selection')
+            self.auto.tick()
+            self.assertEqual(self.dispatcher.db.execute('SELECT count(*) FROM autonomy_item').fetchone()[0],2)
+
+    def test_selection_tracks_named_dependencies_and_native_results(self):
+        self.managed_options()
+        task = 'auto-' + 'a'*24
+        (self.repo/'selection.md').write_text(task)
+        self.git('add','selection.md')
+        self.git('commit','-m','Selection')
+        self.git('checkout','-b','pending')
+        self.git('commit','--allow-empty','-m','New result')
+        tip = self.git('rev-parse','HEAD')
+        self.git('checkout','fixture')
+        snapshot = {'tasks':[], 'ready_receipts':[]}
+        def key():
+            return self.auto.planning_key(snapshot)[0]
+        before = key()
+        snapshot['ready_receipts'].append(dict(task_id=task,final_commit=tip,purpose='delivery'))
+        completed = key()
+        self.assertNotEqual(before,completed)
+        self.git('merge','--ff-only','pending')
+        integrated = key()
+        self.assertNotEqual(integrated,completed)
+        snapshot['tasks'].append(dict(task_id='next',task_pool='gpu',queue_state='pending',
+                                      purpose='delivery',dependencies=[dict(task='input',when='integrated')]))
+        pending = key()
+        snapshot['ready_receipts'].append(dict(task_id='input',final_commit=tip,purpose='delivery'))
+        self.assertNotEqual(pending,key())
+        self.auto.add(self.item(), 'operator-policy')
+        self.auto.save('fix-test-one','completed',{},'native')
+        self.c['native_profiles'] = {'fixture':'recipe'}
+        pending = key()
+        snapshot['ready_receipts'].append(dict(task_id='native',final_commit=tip,purpose='delivery'))
+        self.assertNotEqual(pending,key())
+
+    def test_compact_worker_materializes_inputs_and_supports_handoff(self):
+        self.managed_options()
+        old, direct, dep = ['auto-' + c*24 for c in 'abc']
+        for name in (old,direct,dep):
+            path = self.repo/'integration'/name
+            path.mkdir(parents=True)
+            (path/'README.md').write_text(name)
+        self.git('add','integration')
+        self.git('commit','-m','Existing records')
+        item = {**self.item(), 'kind':'offline', 'references':['integration/'+direct+'/README.md']}
+        self.auto.add(item, 'operator-policy')
+        item['dependencies'] = [{'task':dep,'when':'verified'}]
+        self.assertIsNone(self.auto.compact_patterns('HEAD', dict(item,kind='fixture'), 'auto-new'))
+        new = 'auto-' + 'd'*24
+        _,reg,detail = self.auto.new_worker(item['key'],new,item)
+        worker = Path(reg['worktree'])
+        self.assertTrue(detail['compact_offline'])
+        self.assertFalse((worker/'integration'/old).exists())
+        self.assertTrue((self.repo/'integration'/old).exists())
+        for name in (direct,dep):
+            self.assertEqual((worker/'integration'/name/'README.md').read_text(), name)
+        def run(*args):
+            return subprocess.check_output(['git','-C',worker,*args],text=True).strip()
+        self.assertEqual(run('show','HEAD:integration/'+old+'/README.md'),old)
+        self.assertEqual(run('status','--porcelain'),'')
+        self.c['workers'] = []
+        snapshot = {'tasks':[], 'ready_receipts':[]}
+        next_task = 'auto-' + 'e'*24
+        self.assertIsNone(self.auto.worker(snapshot, dict(item,kind='fixture'), next_task))
+        self.assertFalse((worker/'integration'/old).exists())
+        reuse = dict(item, references=['integration/'+old+'/README.md'])
+        self.assertEqual(self.auto.worker(snapshot, reuse, next_task)[0], new)
+        self.assertEqual((worker/'integration'/old/'README.md').read_text(), old)
+        out = worker/'integration'/new
+        out.mkdir()
+        (out/'results.json').write_text('{}')
+        run('add','integration/'+new+'/results.json')
+        run('commit','-m','Deliver fixture')
+        self.assertEqual(run('show','HEAD:integration/'+new+'/results.json'),'{}')
+
     def test_managed_reuse_discovers_historical_registry_without_a_fixed_list(self):
         managed = self.root/'runs'
         root = managed/'previous'/'autonomy'/'historic-worker'

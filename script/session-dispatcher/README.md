@@ -1104,6 +1104,30 @@ restarts. It never resends an OpenCode assignment or replays a historical comman
 After the bound, an unchanged unaccounted unit remains for explicit attention.
 ## Managed checkout and evidence lifecycle
 
+Two optional repository-local Git settings reduce work in managed pools.
+The observer reads them at startup. They confer no new execution, admission
+or acceptance permissions. Set them in local Git configuration only after
+reviewing the target repository. No setting changes existing task pins.
+
+* `dispatcher.planningInput` names a tracked roadmap relative to the project
+  root. The planner pins its current blob via the target commit. An empty
+  planning round is reused across unrelated offline deliveries and archives.
+  To wake planning, update that roadmap or change a relevant gate. Mention
+  a specific automatic task ID in the roadmap to track its completion and
+  integration. Pending consumer dependencies, native results, correction
+  anchors and recipe changes also participate. Direct proposal intake runs
+  independently. Leave unset for the original broad planning triggers.
+* `dispatcher.compactOffline=true` requires an ordinary non-bare repository
+  already configured with `extensions.worktreeConfig=true`, no shared
+  `core.worktree`, and Git supporting cone sparse checkout. Newly created
+  offline workers omit historical automatic delivery directories except
+  declared inputs, dependencies and the current output. All Git objects
+  remain accessible by commit. Guarded reuse expands the worker for added
+  inputs. Existing full checkouts stay full. Fixture and native jobs require
+  full workers. The disk reserve calculation remains conservative.
+  Unset the option to stop allocating or reusing compact checkouts. Preserve
+  existing workers for normal guarded retirement.
+
 For the approved managed registry, set `managed_worktrees` to the existing
 absolute dispatcher state directory that owns the checkouts, `reuse_ref` to
 the integration branch, and `sync_integrated_workers: true`. Compatible

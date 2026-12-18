@@ -134,6 +134,7 @@ class Autonomy:
         self.d, self.c = dispatcher, config
         self.batch = Batch(dispatcher)
         self.activity = activity or self.cross_server_idle
+        self.planning_input, self.compact_offline = self.local_options()
         self.archive_checks = {}
         self.retire_cursor = 0
         with self.d.atomic():
@@ -349,6 +350,86 @@ class Autonomy:
                               (self.c['id'], task, receipt['final_commit'], encoded(detail)))
             self.save(row['key'], 'completed', detail)
 
+    def local_options(self):
+        """Use only the managed repository's local configuration, never task text."""
+        if not self.c.get('managed_worktrees'):
+            return None, False
+        repo = self.c['repository']
+        def option(key):
+            value = subprocess.run(['git', '-C', repo, 'config', '--local', '--no-includes', '--get', key],
+                                   capture_output=True, text=True)
+            require(value.returncode in (0, 1), 'Cannot read managed checkout options')
+            return value.stdout.strip()
+        path = option('dispatcher.planningInput')
+        require(not path or (re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_./-]{0,299}', path)
+                             and '..' not in PurePosixPath(path).parts), 'Invalid planning input')
+        compact = option('dispatcher.compactOffline') == 'true'
+        # Never let sparse-checkout migrate the shared repository configuration.
+        if compact:
+            require(option('extensions.worktreeConfig') == 'true' and not option('core.worktree')
+                    and option('core.bare') in ('', 'false'), 'Prepare per-worktree config before compact checkout')
+        return path or None, compact
+
+    def planning_key(self, snapshot):
+        refs = list(PLANNING_REFERENCES)
+        progress = sorted((r['task_id'], r['final_commit']) for r in snapshot['ready_receipts']
+                          if r.get('purpose', 'delivery') == 'delivery')
+        if not self.c.get('managed_worktrees'):
+            return 'propose-' + digest(progress)[:20], refs
+        repo = self.c['repository']
+        target = git(repo, 'rev-parse', self.c['reuse_ref']).decode().strip()
+        ancestors = set(git(repo, 'rev-list', target).decode().splitlines())
+        if self.planning_input:
+            # Follow explicit release inputs, native results and the exact gates
+            # of pending consumers. Unrelated archive and planning churn is inert.
+            refs = [self.planning_input]
+            roadmap = git(repo, 'cat-file', 'blob', target + ':' + self.planning_input)
+            watched = set(re.findall(r'(?<![A-Za-z0-9_-])auto-[a-f0-9]{24}(?![A-Za-z0-9_-])',
+                                     roadmap.decode()))
+            native = self.c.get('native_profiles', {})
+            watched.update(t for t, kind in self.d.db.execute(
+                "SELECT task_id,json_extract(payload,'$.kind') FROM autonomy_item WHERE policy=?",
+                (self.c['id'],)) if kind in native)
+            edges = sorted((r['task_id'], d['task'], d['when']) for r in snapshot['tasks']
+                           if r['queue_state'] == 'pending' and r.get('purpose') == 'delivery'
+                           and r['task_pool'] == self.c['pool'] for d in r['dependencies'])
+            watched.update(t for _, t, _ in edges)
+            progress = [(t, tip) for t, tip in progress if t in watched]
+            inputs = [self.planning_input, digest(roadmap.decode()), edges,
+                      self.c.get('native_scopes', []), self.c.get('operator_seed_scopes', []),
+                      self.c.get('native_operator_seeds_only', False), self.c.get('native_profiles', {})]
+        else:
+            inputs = [git(repo, 'rev-parse', target + ':' + path).decode().strip() for path in refs]
+        integrated = [task for task, commit in progress if commit in ancestors]
+        progress = [progress, integrated, inputs, self.c['scopes'], self.correction_anchors()]
+        if self.c.get('standing_native_profiles'):
+            progress.append({kind:(scopes,self.c['native_profiles'][kind])
+                             for kind,scopes in self.c['standing_native_profiles'].items()})
+        if self.c.get('reviewed_native_holds'):
+            progress.append(self.c['reviewed_native_holds'])
+        return 'propose-' + digest(progress)[:20], refs
+
+    def compact_inputs(self, item, task):
+        # Only pass exact automatically generated directory names to Git.
+        needed = {p.split('/')[1] for p in item['references'] if p.startswith('integration/')}
+        needed.update(d['task'] for d in item['dependencies'])
+        needed.add(task)
+        return {'integration/' + name for name in needed if re.fullmatch('auto-[a-f0-9]{24}', name)}
+
+    def compact_patterns(self, base, item, task):
+        if not self.compact_offline or not item or item['kind'] != 'offline':
+            return None
+        keep = self.compact_inputs(item, task)
+        for directory in ('', 'integration/'):
+            paths = git(self.c['repository'], 'ls-tree', '-z', '-d', '--name-only', base, '--', directory or '.')
+            for path in paths.decode().split('\0'):
+                if not path or path == 'integration' or re.fullmatch('integration/auto-[a-f0-9]{24}', path):
+                    continue
+                if not re.fullmatch('[a-zA-Z0-9_./-]+', path):
+                    return None  # Preserve unusual paths with an ordinary full checkout.
+                keep.add(path)
+        return '\n'.join(sorted(keep)) + '\n'
+
     def sync_worker(self, root, local, target, reg, client):
         """Opt-in fast-forward after integration; no resets, dirty/active adoption or new trees."""
         metadata = Path(local['git_dir'])
@@ -390,7 +471,7 @@ class Autonomy:
                             'method':'guarded ff-only after integrated receipt ancestry',
                             'ignored_artifacts_preserved':len(ignored)}
 
-    def worker(self, snapshot):
+    def worker(self, snapshot, item=None, task=None):
         self.worker_sync = None
         busy = {t['worktree'] for t in snapshot['tasks'] if t['worktree_reserved']}
         busy.update(self.prepared_worktrees())
@@ -407,6 +488,12 @@ class Autonomy:
                 local = identity(root)
                 if local['status'] or local['common'] != reg['common'] or local['branch'] != reg['branch']:
                     continue
+                sparse = Path(local['git_dir']) / 'info' / 'sparse-checkout'
+                if sparse.exists():
+                    if not self.compact_offline or not item or item['kind'] != 'offline' or not task:
+                        continue
+                    if git(root, 'config', '--worktree', '--get', 'dispatcher.compactWorker').strip() != b'true':
+                        continue
                 require(reg['model'] == self.c['model'], 'Model drift')
                 if not self.activity(root): continue
                 self.d.check_lease(local)
@@ -432,6 +519,20 @@ class Autonomy:
                     self.sync_worker(root,local,reusable_base,reg,client)
                 else:
                     require(local['head'] == reusable_base, 'Reuse requires the approved base')
+                if sparse.exists():
+                    # Never let expansion replace ignored scratch or touch a reserved worker.
+                    additions = sorted(self.compact_inputs(item, task))
+                    fresh = report(self.d.path)
+                    require(not any(t['worktree'] == root and t['worktree_reserved'] for t in fresh['tasks']),
+                            'Worker became reserved before expansion')
+                    self.d.check_lease(local)
+                    after = identity(root)
+                    require(after['head'] == reusable_base and not after['status'] and self.activity(root)
+                            and client.idle(reg['session_id']), 'Worker changed before expansion')
+                    require(not git(root, 'ls-files', '--others', '--ignored', '--exclude-standard', '--', *additions),
+                            'Ignored files in expansion paths')
+                    git(root, 'sparse-checkout', 'add', '--skip-checks', *additions)
+                    require(not identity(root)['status'], 'Compact expansion was not clean')
                 return name, reg
             except (DispatchError, OSError, ValueError, subprocess.SubprocessError):
                 continue
@@ -582,7 +683,7 @@ class Autonomy:
             append({**intent,'stage':'retired','retired_at':now()})
             return intent
 
-    def new_worker(self, key, task):
+    def new_worker(self, key, task, item=None):
         require(not self.c.get('reuse_only'), 'Reuse-only policy forbids creating worktrees')
         used = self.d.db.execute("SELECT count(*) FROM autonomy_item WHERE policy=? AND json_extract(detail,'$.new_worktree') IS NOT NULL",
                                  (self.c['id'],)).fetchone()[0]
@@ -597,8 +698,17 @@ class Autonomy:
         base = self.c['base']
         if self.c.get('managed_worktrees'):
             base = git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip()
-        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', '-b', task, str(root), base],
+        patterns = self.compact_patterns(base, item, task)
+        args = ['--no-checkout'] if patterns else []
+        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', *args, '-b', task, str(root), base],
                        check=True, capture_output=True)
+        if patterns:
+            subprocess.run(['git', '-C', root, 'sparse-checkout', 'set', '--cone', '--stdin'],
+                           input=patterns, text=True, capture_output=True, check=True)
+            git(root, 'read-tree', '-mu', 'HEAD')
+            require(not identity(root)['status'], 'Compact checkout did not materialize cleanly')
+            git(root, 'config', '--worktree', 'dispatcher.compactWorker', 'true')
+            detail['compact_offline'] = True
         self.save(key, 'creating_session', detail)
         client = self.d.client_factory(self.c['connection'])
         session = client.json('POST', '/api/session', {'id': sid, 'title': 'Qwen: ' + key, 'agent': 'build',
@@ -664,6 +774,14 @@ class Autonomy:
                                                                        else self.c.get('native_profiles',{}))]
         context['standing_native_recipe_scopes'] = standing
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
+        if self.compact_offline and item['kind'] == 'offline':
+            output += (' Historical delivery directories may be sparse. Read omitted files using '
+                       'git show at the exact reference_origins or dependency commit. Never change '
+                       'checkout patterns. Keep routine captures in private scratch through review. '
+                       'Follow project retention rules for durable evidence and preserve failures.')
+        if source == 'planner' and self.planning_input:
+            output += (' Use the pinned planning input as the active roadmap. Read the older plan '
+                       'and handover only for relevant historical context.')
         prefix = (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
                   .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n')
         sections = [('current_assignments', live), ('known_work', current),
@@ -867,27 +985,11 @@ class Autonomy:
                 return {'state':'planning_requires_operator_seed'}
             native_scopes = set(self.c.get('native_scopes', []))
             planning_scope = min(planning_scopes, key=lambda scope: scope in native_scopes)
-            # A finished delivery or a newly integrated input can advance the frontier.
-            # Planning receipts and unrelated target commits cannot.
-            progress = sorted((r['task_id'], r['final_commit']) for r in snapshot['ready_receipts']
-                              if r.get('purpose', 'delivery')=='delivery')
-            if self.c.get('managed_worktrees'):
-                target = git(self.c['repository'], 'rev-parse', self.c['reuse_ref']).decode().strip()
-                inputs = [git(self.c['repository'], 'rev-parse', target + ':' + path).decode().strip()
-                          for path in PLANNING_REFERENCES]
-                ancestors = set(git(self.c['repository'], 'rev-list', target).decode().splitlines())
-                integrated = [task for task, commit in progress if commit in ancestors]
-                progress = [progress, integrated, inputs, self.c['scopes'], self.correction_anchors()]
-                if self.c.get('standing_native_profiles'):
-                    progress.append({kind:(scopes,self.c['native_profiles'][kind])
-                                    for kind,scopes in self.c['standing_native_profiles'].items()})
-                if self.c.get('reviewed_native_holds'):
-                    progress.append(self.c['reviewed_native_holds'])
-            key = 'propose-' + digest(progress)[:20]
+            key, planning_refs = self.planning_key(snapshot)
             if not self.d.db.execute('SELECT 1 FROM autonomy_item WHERE policy=? AND key=?', (self.c['id'],key)).fetchone():
                 self.add({'key':key,'scope':planning_scope,'kind':'offline',
                           'objective':'PLANNING ONLY: inspect the pinned roadmap and completed task records. Propose independent implementation, ordinary release-engineering, and qualification follow-ups. Advance into an applicable standing native recipe when its exact input and integrated prerequisite are available and host-only work is complete. Read existing evidence first; do not reopen closed gates, repeat reports, launch discovery or create work merely to fill capacity. Return an empty tasks list and precise reason if no useful unblocked work remains.',
-                          'references':list(PLANNING_REFERENCES),'dependencies':[]}, 'planner')
+                          'references':planning_refs,'dependencies':[]}, 'planner')
                 rows=self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND key=?", (self.c['id'],key)).fetchall()
         for row in rows[:max(0,self.c['backlog']-len(pending))]:
             task='auto-'+digest([self.c['id'],row['key']])[:24]
@@ -909,7 +1011,7 @@ class Autonomy:
                             and client.idle(reg['session_id']),'Prepared queue worker advanced')
                     client.viewed_suffix(reg['session_id'],reg['cursor'],allow_usage=True)
                 else:
-                    worker=self.worker(snapshot)
+                    worker=self.worker(snapshot, item, task)
                     if worker:
                         name,reg=worker
                         self.save(row['key'],'approving',{'registry':name, **({'worker_sync':self.worker_sync} if self.worker_sync else {})},task)
@@ -924,7 +1026,7 @@ class Autonomy:
                                 len(pending) >= pool['capacity']-pool['external'] or not self.checkout_fits()):
                             self.save(row['key'], 'pending', {'wait':'checkout_resource_or_admission'})
                             break
-                        name,reg,detail=self.new_worker(row['key'],task)
+                        name,reg,detail=self.new_worker(row['key'],task,item)
                 learning={**self.c['learning'],'model':self.c['model']}
                 directory = 'integration/'+task+'/'
                 paths = ([directory+'README.md', directory+'followups.json']
