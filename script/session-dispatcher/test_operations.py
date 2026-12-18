@@ -264,6 +264,22 @@ class OperationsTests(unittest.TestCase):
         self.assertEqual(self.api.posts, [])
         self.assertEqual(len(fixture.calls), 3)
 
+    def test_scheduler_preserves_receipts_and_reservations_without_event_queries(self):
+        self.ready_for_review()
+        expected = report(self.ledger, at=self.at)
+        self.assertIsNotNone(expected['tasks'][0]['run_tool_outcomes'])
+        expected['tasks'][0]['run_tool_outcomes'] = None
+        before = self.ledger.read_bytes()
+        connect = sqlite3.connect
+        def guarded(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_authorizer(lambda op, table, *rest: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and table == 'observed' else sqlite3.SQLITE_OK)
+            return db
+        with patch('operations.sqlite3.connect', side_effect=guarded):
+            self.assertEqual(report(self.ledger, at=self.at, include_outcomes=False), expected)
+        self.assertEqual(self.ledger.read_bytes(), before)
+
     def test_tool_results_are_scoped_to_current_observed_run(self):
         self.enqueue()
         self.batch.tick(self.at)

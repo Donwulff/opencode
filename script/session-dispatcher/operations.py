@@ -64,7 +64,8 @@ def inference_status(url, *, timeout=3):
     return result
 
 
-def report(database, *, live=False, run_dir=None, at=None, client_factory=Client, inference_url=None):
+def report(database, *, live=False, run_dir=None, at=None, client_factory=Client, inference_url=None,
+           include_outcomes=True):
     runner_at = at
     at = at or datetime.now(timezone.utc)
     path = Path(database).absolute()
@@ -88,12 +89,22 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
         version = db.execute("PRAGMA user_version").fetchone()[0]
         require(version in (3, 4, 5, 6), "Operational status requires a supported queue ledger")
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        tasks = {row['id']: dict(row) for row in db.execute("SELECT * FROM task")}
-        units = {row['task_id']: dict(row) for row in db.execute("SELECT * FROM unit")}
-        queued = [dict(row) for row in db.execute("SELECT * FROM queued ORDER BY created,task_id")]
+        tasks = {row['id']: row for row in db.execute(
+            "SELECT id,state,updated,cursor,issue,hazard,run_start,terminal,verification FROM task")}
+        units = {row['task_id']: row for row in db.execute(
+            "SELECT task_id,detail,stage,updated,fork_id FROM unit")}
+        queued = db.execute("SELECT task_id,state,updated,issue,spec FROM queued ORDER BY created,task_id").fetchall()
         pools = [dict(row) for row in db.execute("SELECT * FROM pool ORDER BY name")]
         integrations = {row[0] for row in db.execute("SELECT task_id FROM integration WHERE stage NOT IN ('merged','deferred')")} \
             if 'integration' in tables else set()
+        counts = {}
+        if 'autonomy_item' in tables:
+            counts['autonomy'] = [dict(r) for r in db.execute('SELECT policy,state,count(*) AS count FROM autonomy_item GROUP BY policy,state')]
+        if 'integration' in tables:
+            counts['integration_counts'] = dict(db.execute('SELECT stage,count(*) FROM integration GROUP BY stage'))
+        if not include_outcomes and not live:
+            # All scheduler inputs are frozen. Release the reader before decoding the queue.
+            db.rollback()
         rows, sessions, ready = [], {}, []
         for row in queued:
             spec = json.loads(row['spec'])
@@ -123,7 +134,7 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
                     'worktree_reserved': bool(reservations), 'reservation_reasons': reservations}
             # Outcomes belong to the current observed run, not historical task attempts.
             item['run_tool_outcomes'] = None
-            if task and task['run_start'] is not None:
+            if include_outcomes and task and task['run_start'] is not None:
                 item['run_tool_outcomes'] = dict(db.execute(
                     "SELECT type,count(*) FROM observed WHERE task_id=? AND seq>? "
                     "AND type IN ('session.tool.success','session.tool.failed') GROUP BY type",
@@ -191,10 +202,7 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
                              'Issue bodies, prompts, tool output and connection credentials are omitted.']}
         if inference_url is not None:
             result['inference'] = inference_status(inference_url)
-        if 'autonomy_item' in tables:
-            result['autonomy'] = [dict(r) for r in db.execute('SELECT policy,state,count(*) AS count FROM autonomy_item GROUP BY policy,state')]
-        if 'integration' in tables:
-            result['integration_counts'] = dict(db.execute('SELECT stage,count(*) FROM integration GROUP BY stage'))
+        result.update(counts)
         return result
     finally:
         db.close()
@@ -202,7 +210,7 @@ def report(database, *, live=False, run_dir=None, at=None, client_factory=Client
 
 def review_ready(database, repository, ref='HEAD', *, snapshot=None):
     """Compare historical receipts to one frozen target, without recertifying a worktree."""
-    snapshot = report(database) if snapshot is None else snapshot
+    snapshot = report(database, include_outcomes=False) if snapshot is None else snapshot
     repository = Path(repository).resolve(strict=True)
     common = git(repository, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip()
     target = git(repository, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()

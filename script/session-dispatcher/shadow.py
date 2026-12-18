@@ -87,7 +87,7 @@ class Shadow:
 
     def _capture(self, task_id, *, target=None, kind='forward'):
         require(kind in ('forward', 'cold_replay'), 'Unknown shadow mode')
-        receipt = next((r for r in report(self.c['database'])['ready_receipts'] if r['task_id'] == task_id), None)
+        receipt = next((r for r in report(self.c['database'], include_outcomes=False)['ready_receipts'] if r['task_id'] == task_id), None)
         require(receipt and receipt.get('purpose') not in ('shadow_review','planning') and receipt['verified_delivery']
                 and receipt['proof_kind'] == 'git_scope', 'Verified delivery required; never shadow a shadow')
         require(receipt['common'] == git(self.c['repository'],'rev-parse','--path-format=absolute','--git-common-dir').decode().strip(),

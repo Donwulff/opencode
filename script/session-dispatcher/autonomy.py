@@ -448,7 +448,7 @@ class Autonomy:
         require(not any(p == q or p.startswith(q+'/') or q.startswith(p+'/') for p in ignored for q in incoming),
                 'Incoming files collide with ignored artifacts')
         # Recheck all owners and both Git identities immediately before the write.
-        fresh = report(self.d.path)
+        fresh = report(self.d.path, include_outcomes=False)
         require(not any(t['worktree'] == root and t['worktree_reserved'] for t in fresh['tasks']),
                 'Worker became reserved before synchronization')
         self.d.check_lease(local)
@@ -522,7 +522,7 @@ class Autonomy:
                 if sparse.exists():
                     # Never let expansion replace ignored scratch or touch a reserved worker.
                     additions = sorted(self.compact_inputs(item, task))
-                    fresh = report(self.d.path)
+                    fresh = report(self.d.path, include_outcomes=False)
                     require(not any(t['worktree'] == root and t['worktree_reserved'] for t in fresh['tasks']),
                             'Worker became reserved before expansion')
                     self.d.check_lease(local)
@@ -646,7 +646,7 @@ class Autonomy:
             return
         with self.batch.lock():
             if root in self.prepared_worktrees() or any(t['worktree']==root and t['worktree_reserved']
-                                                       for t in report(self.d.path)['tasks']):
+                                                       for t in report(self.d.path, include_outcomes=False)['tasks']):
                 return
             if self.checkout_input(root, target, refs[1:]):
                 return
@@ -740,7 +740,7 @@ class Autonomy:
         anchors = self.correction_anchors()
         referenced_anchors = [path for path in anchors if path in item['references']]
         context['known_correction_anchors'] = referenced_anchors
-        snapshot = report(self.d.path)
+        snapshot = report(self.d.path, include_outcomes=False)
         assignments = {entry['task_id']:entry for entry in snapshot['tasks']}
         current, historical = [], []
         own = set()
@@ -830,7 +830,7 @@ class Autonomy:
                 # Spend the time before the next admission poll on cleanup.
                 while time.monotonic() < deadline:
                     cursor = self.retire_cursor
-                    snapshot = report(self.d.path)
+                    snapshot = report(self.d.path, include_outcomes=False)
                     retired = self.retire_surplus(snapshot)
                     if retired:
                         result.setdefault('retirements', []).append(retired)
@@ -948,7 +948,7 @@ class Autonomy:
 
     def _tick(self):
         at = datetime.now(timezone.utc)
-        snapshot = report(self.d.path)
+        snapshot = report(self.d.path, include_outcomes=False)
         self.consume(snapshot)
         for value in self.c.get('seeds', []):
             try: self.add(value, 'operator-policy')
@@ -1040,7 +1040,7 @@ class Autonomy:
                     self.save(row['key'],'enqueue_wait',{'wait':'ledger_writer_busy'},task)
                     raise
                 self.save(row['key'],'queued',{**detail,'wait':None},task)
-                snapshot=report(self.d.path)
+                snapshot=report(self.d.path, include_outcomes=False)
                 pending = pending_deliveries()
             except QueueBusy:
                 raise

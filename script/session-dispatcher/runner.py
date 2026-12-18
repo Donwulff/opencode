@@ -226,7 +226,9 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                 try:
                     if automatic:
                         state['autonomy'] = automatic.tick()
-                    result = batch.tick()  # Existing recovery/reconciliation precedes pending admission.
+                    # Only managed logs omit completed and held dependency detail.
+                    managed = automatic and automatic.c.get('managed_worktrees')
+                    result = batch.tick(compact=True) if managed else batch.tick()
                     next_poll = min(deadline, time.monotonic() + config['interval'])
                     if automatic and automatic.c.get('retire_idle'):
                         automatic.maintain(state['autonomy'], next_poll)
@@ -270,7 +272,7 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                 state.update(heartbeat_at=now(), last_successful_tick_at=now(), phase=result['phase'],
                              ticks=state['ticks'] + 1, status='waiting')
                 save()
-                if automatic and automatic.c.get('managed_worktrees'):
+                if managed:
                     # Full frozen receipts remain queryable in the ledger.
                     tasks = result.get('tasks', [])
                     logged = {**result, 'queue_counts':dict(Counter(t['state'] for t in tasks)),

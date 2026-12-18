@@ -435,9 +435,12 @@ class Batch:
     def save(self, task_id, state, issue=None):
         self.d.db.execute("UPDATE queued SET state=?,issue=?,updated=? WHERE task_id=?", (state, issue, now(), task_id))
 
-    def status(self):
+    def status(self, *, compact=False):
         tasks = [dict(row) for row in self.d.db.execute("SELECT task_id,state,issue FROM queued ORDER BY created,task_id")]
         for row in tasks:
+            # Managed logs retain counts for historical rows but discard their details.
+            if compact and row['state'] not in ('active', 'pending', 'continuing'):
+                continue
             try:
                 dependencies = self.dependencies.states(row['task_id'])
                 if dependencies:
@@ -463,7 +466,7 @@ class Batch:
             if state:
                 self.d.db.execute("UPDATE pool SET state=? WHERE name=?", (state, name))
 
-    def tick(self, at=None):
+    def tick(self, at=None, *, compact=False):
         at = at or datetime.now(timezone.utc)
         require(at.tzinfo is not None, "Queue clock needs an explicit UTC offset")
         with self.lock():
@@ -552,7 +555,7 @@ class Batch:
                     self.save(task_id, "blocked", str(error))
                     # Only this assignment is held. Existing ownership, inference
                     # reservations and provider limits still fence all other admissions.
-            result = self.status()
+            result = self.status(compact=compact)
             pending = [row for row in result["tasks"] if row["state"] in ("pending", "continuing")]
             active = [row for row in result["tasks"] if row["state"] == "active"]
             open_work = False

@@ -624,6 +624,13 @@ their ownership. This preflight does not replace or hot-reload the live observer
 
 ### Operational status and bounded observer
 
+Scheduling and receipt selection read queue, task and learning metadata in
+one snapshot. They skip historical tool counts and release the SQLite read
+transaction before decoding queue entries. Operational status retains the
+per-run counts. Managed observer logs expand dependencies only for active,
+pending and continuing assignments. Full queue status still includes all
+rows and their dependency detail. Admission and recovery checks are unchanged.
+
 Milestone 1 adds a read-only operational view and a process wrapper around the
 same `Batch.tick()` loop. It adds no ledger tables, server or model calls.
 Plain `batch.py status` retains its existing output. For operational JSON use

@@ -34,6 +34,21 @@ class BatchTests(unittest.TestCase):
     def enqueue(self, task='doc-1', worker='worker'):
         return self.batch.enqueue(task, worker, 'Change pending to verified.', ['README.md'], self.policy)
 
+    def test_managed_tick_only_expands_logged_dependencies(self):
+        self.enqueue()
+        self.batch.defer_pending('doc-1', 'Replaced before admission')
+        self.batch.enqueue('next', 'worker', 'Wait for prerequisite.', ['README.md'], self.policy,
+                           [{'task':'doc-1', 'when':'verified'}])
+        with patch.object(self.batch.dependencies, 'states', wraps=self.batch.dependencies.states) as states:
+            compact = self.batch.tick(self.at, compact=True)
+            self.assertEqual({call.args[0] for call in states.call_args_list}, {'next'})
+            states.reset_mock()
+            full = self.batch.tick(self.at)
+            self.assertEqual({call.args[0] for call in states.call_args_list}, {'doc-1', 'next'})
+        self.assertEqual(compact, full)
+        self.assertEqual(compact['phase'], 'blocked')
+        self.assertEqual(self.api.posts, [])
+
     def test_storage_pressure_waits_and_resumes_existing_queue(self):
         self.enqueue()
         db = self.dispatcher.path

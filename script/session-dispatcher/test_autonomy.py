@@ -794,7 +794,8 @@ class AutonomyTests(unittest.TestCase):
         path.write_text(json.dumps(self.c))
         path.chmod(0o600)
         root = self.root/'standing-run'
-        def tick():
+        def tick(*, compact):
+            self.assertTrue(compact)
             request_stop(self.ledger, root)
             return {'phase':'paused'}
         with patch('autonomy.Autonomy.tick', return_value={'state':'outside_window'}), patch('batch.Batch.tick', side_effect=tick):
