@@ -437,6 +437,10 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError,'successful terminal'):
             self.batch.defer_idle('doc-1','Moved fixture',moved_through=move['durable']['seq'])
 
+        with self.assertRaisesRegex(DispatchError,'Bound the exact'):
+            self.batch.defer_idle('doc-1','Moved fixture',moved_through=original['cursor']+2049)
+        for _ in range(640):
+            self.api.append(sid,'session.message.updated')
         terminal = self.api.append(sid,'session.execution.succeeded')['durable']['seq']
         self.api.sessions[sid]['info']['location'] = {'directory': str(self.root / 'unexpected')}
         with self.assertRaisesRegex(DispatchError,'binding differs'):

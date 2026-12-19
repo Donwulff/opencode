@@ -123,7 +123,9 @@ def settled_placement_tail(client, task, through):
     """Prove an idle moved session without attributing its delivery or effects."""
     sid = task['session_id']
     registration = json.loads(task['registry'])
-    events = retained_tail(client, sid, task['cursor'], through, 512)
+    # A placement hold starts at registration, so the proof spans the
+    # entire assignment. Keep the shorter limits on other tail proofs.
+    events = retained_tail(client, sid, task['cursor'], through, 2048)
     control = [e for e in events if e['type'].startswith('session.execution.')
                or e['type'] in ('session.moved','session.agent.selected','session.model.selected')]
     require([e['type'] for e in control] ==

@@ -855,7 +855,8 @@ the exact held task cursor, hazard, worktree lease and review requirement.
 Tool effects still require review. Future activity restores the reservation.
 
 For an unreconciled placement hold, `defer-idle --moved-through CURSOR`
-accepts one exact retained session move followed by a successful native
+checks up to 2,048 consecutive events from registration. It requires
+one exact retained session move followed by a successful native
 terminal event. The original task admission and the move request must match
 their deliveries, the current directory must match the move, and agent,
 model, project and session identity must match the original registration.
