@@ -317,7 +317,13 @@ retests from the original trial. No disagreement changes acceptance authority.
 observer. It consumes verified task+learning results, validates `followups.json`
 against operator-authorized scopes/recipes, and enqueues through `Batch`. Qwen
 also gets a bounded proposal-only assignment when the workset needs replenishing.
-No Codex planning wake is required. Stable work keys deduplicate proposals. A
+No Codex planning wake is required. Stable work keys deduplicate proposals.
+An operator-policy delivery may add `"followups": "none"` to the six proposal
+fields. Use this when a coordinator must select the next step. The worker
+must return an empty tasks array. Intake rejects any nonempty array against
+the stored parent contract, even after archival, and records the rejection
+in proposal feedback. This applies only to that parent's followups.json.
+Independent planning and existing assignments keep their own gates. A
 no-work result can be reused until a delivery finishes, an input integrates,
 or a managed roadmap or standing recipe changes the available work.
 The two additive `autonomy_item`/`autonomy_seen` tables live in the same ledger;

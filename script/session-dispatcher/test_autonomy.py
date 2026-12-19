@@ -546,6 +546,29 @@ class AutonomyTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(['git','-C',str(tree),'rev-parse','HEAD'],text=True).strip(),tip)
         self.assertEqual(self.dispatcher.db.execute("SELECT count(*) FROM autonomy_item WHERE json_extract(detail,'$.new_worktree') IS NOT NULL").fetchone()[0],3)
 
+    def test_operator_can_forbid_followups_even_after_archive(self):
+        self.git('branch','main',self.c['base'])
+        self.c.update(reuse_ref='refs/heads/main', native_profiles={'private-cycle':'Ordinary transactions'},
+                      native_scopes=['tests'], standing_native_profiles={'private-cycle':['tests']})
+        item = dict(self.item(), followups='none')
+        with self.assertRaisesRegex(DispatchError,'schema mismatch'):
+            self.auto.add(item,'worker')
+        with self.assertRaisesRegex(DispatchError,'schema mismatch'):
+            self.auto.add(dict(item,followups=False),'operator-policy')
+        self.auto.add(item,'operator-policy')
+        self.auto.tick(); self.batch.tick(self.at)
+        db = self.dispatcher.db
+        task = db.execute("SELECT task_id FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0]
+        self.assertIn('empty tasks array',self.dispatcher.task(task)['payload'])
+        _,tip = self.finish(task,[self.item('next-fixture'),dict(self.item('next-native'),kind='private-cycle')])
+        self.git('update-ref','refs/heads/main',tip)
+        self.auto = Autonomy(self.dispatcher,self.c,activity=lambda root:True)
+        self.auto.consume(report(self.ledger))
+        detail = json.loads(db.execute('SELECT detail FROM autonomy_seen WHERE task_id=?',(task,)).fetchone()[0])
+        self.assertEqual(detail['accepted'],[])
+        self.assertEqual(detail['rejected'],['Parent assignment forbids follow-ups'])
+        self.assertEqual(db.execute('SELECT count(*) FROM autonomy_item').fetchone()[0],1)
+
     def test_native_followup_waits_for_its_own_parent_integration(self):
         self.git('branch','main',self.c['base'])
         self.c.update(reuse_ref='refs/heads/main', native_profiles={'private-cycle':'Only ordinary isolated transactions'},

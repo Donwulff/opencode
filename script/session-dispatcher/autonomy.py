@@ -109,8 +109,11 @@ def policy(path):
     return c
 
 
-def proposal(value, config):
-    require(isinstance(value, dict) and set(value) == {'key', 'scope', 'kind', 'objective', 'references', 'dependencies'},
+def proposal(value, config, *, operator=False):
+    fields = {'key', 'scope', 'kind', 'objective', 'references', 'dependencies'}
+    if operator and isinstance(value, dict) and value.get('followups') == 'none':
+        fields.add('followups')
+    require(isinstance(value, dict) and set(value) == fields,
             'Proposal schema mismatch')
     require(isinstance(value['key'], str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{2,95}', value['key']), 'Invalid work key')
     require(value['scope'] in config['scopes'] and value['kind'] in ('offline', 'fixture', *config.get('native_profiles', {})), 'Unapproved scope/recipe')
@@ -200,7 +203,7 @@ class Autonomy:
         return sorted(anchors)
 
     def add(self, value, source):
-        value = proposal(value, self.c)
+        value = proposal(value, self.c, operator=source == 'operator-policy')
         excluded = self.c.get('excluded_work', {}).get(value['key'])
         require(not excluded, 'Work outside this policy: ' + (excluded or ''))
         if source!='operator-policy' and value['scope'] in self.c.get('operator_seed_scopes', []):
@@ -329,6 +332,9 @@ class Autonomy:
                     require(isinstance(body, dict) and set(body) == {'tasks', 'reason'}
                             and isinstance(body['tasks'], list) and len(body['tasks']) <= 8
                             and isinstance(body['reason'], str), 'Invalid follow-up envelope')
+                    # The frozen parent contract controls intake even after automatic archival.
+                    if json.loads(row['payload']).get('followups') == 'none':
+                        require(not body['tasks'], 'Parent assignment forbids follow-ups')
                     for value in body['tasks']:
                         try:
                             value = proposal(value, self.c)
@@ -774,6 +780,12 @@ class Autonomy:
                                                                        else self.c.get('native_profiles',{}))]
         context['standing_native_recipe_scopes'] = standing
         context['native_recipe_scopes'] = self.c.get('native_scopes',[])
+        if item.get('followups') == 'none':
+            output += (' This delivery ends here. Return an empty tasks array in followups.json '
+                       'and explain any remaining work in reason. This overrides general follow-up guidance.')
+            context['available_followup_recipes'] = []
+            context['standing_native_recipe_scopes'] = {}
+            context['native_recipe_scopes'] = []
         if self.compact_offline and item['kind'] == 'offline':
             output += (' Historical delivery directories may be sparse. Read omitted files using '
                        'git show at the exact reference_origins or dependency commit. Never change '
