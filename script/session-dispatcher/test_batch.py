@@ -631,6 +631,70 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(len(self.api.posts), 1)
         return result
 
+    def test_transport_failure_releases_only_inference_after_explicit_review(self):
+        self.failed({'type': 'provider.transport'})
+        sid = 'ses_fixture'
+        original = dict(self.dispatcher.task('doc-1'))
+        cursor = original['cursor']
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+        receipt = self.batch.defer_idle('doc-1', 'Outage', failed_through=cursor)
+        self.assertEqual(receipt['queue_state'], 'blocked')
+        self.assertEqual(dict(self.dispatcher.task('doc-1')), original)
+        self.assertEqual(self.life.unit('doc-1')['stage'], 'needs_review')
+        with self.assertRaisesRegex(DispatchError, 'reserves'):
+            self.approve()
+        self.assertIsNone(self.batch.availability('gpu', self.at))
+        self.api.sessions[sid]['active'] = True
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+        self.api.sessions[sid]['active'] = False
+        self.api.append(sid, 'session.viewed')
+        self.assertIsNone(self.batch.availability('gpu', self.at))
+        self.api.append(sid, 'session.execution.started')
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+        self.assertEqual(len(self.api.posts), 1)
+
+    def test_transport_failure_checks_history_tools_and_exact_read_tail(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        sid = 'ses_fixture'
+        self.api.finish(terminal=None)
+        tool = dict(assistantMessageID='msg_one', id='tool_one')
+        self.api.append(sid, 'session.tool.input.started', **tool)
+        result = self.api.append(sid, 'session.tool.success', **tool)
+        self.api.append(sid, 'session.step.failed', error={'type':'provider.transport'})
+        self.api.append(sid, 'session.execution.failed')
+        self.batch.tick(self.at)
+        tail = self.api.append(sid, 'session.viewed')['durable']['seq']
+        with self.assertRaisesRegex(DispatchError, 'watermark'):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=tail-1)
+        result['data']['id'] = 'other'
+        with self.assertRaisesRegex(DispatchError, 'history differs'):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=tail)
+        result['data']['id'] = tool['id']
+        self.api.sessions[sid]['forms'] = [{'id':'form'}]
+        with self.assertRaisesRegex(DispatchError, 'not settled'):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=tail)
+        self.api.sessions[sid]['forms'] = []
+        self.batch.defer_idle('doc-1', 'Outage', failed_through=tail)
+        self.assertIsNone(self.batch.availability('gpu', self.at))
+        self.api.append(sid, 'session.tool.input.started', **tool)
+        with self.assertRaisesRegex(DispatchError, 'Unfinished'):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=tail+1)
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+
+    def test_transport_failure_refuses_other_causes_and_continuations(self):
+        self.failed({'type': 'provider.api'})
+        task = self.dispatcher.task('doc-1')
+        with self.assertRaisesRegex(DispatchError, 'terminal transport'):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=task['cursor'])
+        recovery = Recovery(self.dispatcher)
+        model = json.loads(task['registry'])['model']
+        plan = recovery.plan('doc-1', model)
+        recovery.prepare('doc-1', model, plan['approval_hash'])
+        with self.assertRaises(DispatchError):
+            self.batch.defer_idle('doc-1', 'Outage', failed_through=task['cursor'])
+        self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
+
     def test_provider_quota_pauses_pool_without_disclosing_error_body(self):
         result = self.failed({'type': 'provider.free-limit', 'message': 'private error', 'retryAfterMs': 1000})
         self.assertEqual(self.batch.pool('gpu')['state'], 'quota')

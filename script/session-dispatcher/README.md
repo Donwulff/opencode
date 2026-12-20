@@ -847,6 +847,16 @@ remain recorded. The pool rechecks liveness and the event tail at admission;
 new activity or an unavailable session API restores the execution reservation.
 Use a separate assignment for any replacement work.
 
+For a blocked original execution ending in `provider.transport`, use
+`batch.py --db LEDGER defer-idle TASK --failed-through CURSOR --reason REASON`
+after reviewing the failure and any tool or background effects. Supply the
+current native watermark. The command checks up to 2,048 retained events
+from registration against the recorded hashes, one admission and execution,
+settled tools, the failed terminal event and any trailing read acknowledgements.
+It refuses continuation attempts. Only the inference reservation is released.
+The task stays blocked with its effects, history and checkout under review.
+New activity or loss of the idle proof restores the reservation.
+
 For a completed delivery under a review hold, `defer-idle --through CURSOR`
 can record a later complete, tool-free exchange at its exact idle cursor.
 The command checks the admission identity, sequence, terminal event, file

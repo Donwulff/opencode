@@ -113,6 +113,58 @@ def settled_restart_tail(db, client, task, through):
     return digest(events)
 
 
+def failed_hold(db, task):
+    if not (task['state'] == 'uncertain' and task['terminal'] == 'failed'
+            and task['hazard'] == 'Execution failed/interrupted; effects may already exist'
+            and task['issue'] is None and task['enqueued'] and task['delivered']
+            and task['delivery_run'] is not None and task['delivery_run'] == task['run_start']):
+        return False
+    return not (db.execute("SELECT 1 FROM sqlite_master WHERE name='attempt'").fetchone()
+                and db.execute("SELECT 1 FROM attempt WHERE task_id=?", (task['id'],)).fetchone())
+
+
+def settled_failure_tail(db, client, task, through):
+    """Release inference only for one original execution ending in a transport failure."""
+    require(failed_hold(db, task), 'An original failed delivery without continuation is required')
+    sid, cursor = task['session_id'], task['cursor']
+    start = json.loads(task['registry'])['cursor']
+    require(through >= cursor and client.idle(sid), 'Failed session is not settled')
+    events = retained_tail(client, sid, start, through, 2048)
+    observed = db.execute('SELECT seq,hash FROM observed WHERE task_id=? ORDER BY seq', (task['id'],))
+    require([tuple(row) for row in observed] == [(e['durable']['seq'], digest(e)) for e in events[:cursor - start]],
+            'Failure history differs from the held task')
+    control = [e for e in events if e['type'].startswith(('session.execution.', 'session.inbox.'))
+               or e['type'] in ('session.moved', 'session.agent.selected', 'session.model.selected')]
+    require([e['type'] for e in control] == ['session.inbox.enqueued', 'session.execution.started',
+                                             'session.inbox.delivered', 'session.execution.failed']
+            and control[0]['data']['inboxID'] == control[2]['data']['inboxID'] == task['message_id']
+            and control[1]['durable']['seq'] == task['delivery_run'], 'Failed execution identity differs')
+    pending = set()
+    for event in events:
+        if not event['type'].startswith('session.tool.'):
+            continue
+        data = event['data']
+        key = (data['assistantMessageID'], data['id'])
+        if event['type'] == 'session.tool.input.started':
+            require(key not in pending, 'Repeated tool input')
+            pending.add(key)
+        elif event['type'] in ('session.tool.success', 'session.tool.failed'):
+            require(key in pending, 'Unattributed tool result')
+            pending.remove(key)
+        else:
+            require(key in pending, 'Unattributed tool activity')
+    require(not pending, 'Unfinished tool activity')
+    end = control[-1]['durable']['seq']
+    # Sequences start at start + 1. The preceding step must explain this failure.
+    step = events[end - start - 2]
+    require(end <= cursor and step['type'] == 'session.step.failed'
+            and step['data'].get('error', {}).get('type') == 'provider.transport'
+            and all(e['type'] == 'session.viewed' for e in events[end - start:]),
+            'Expected a terminal transport failure followed only by read acknowledgements')
+    require(settled_idle(client, {**dict(task), 'cursor': through}), 'Failed session changed')
+    return digest(events)
+
+
 def placement_hold(task):
     return (task['state'] == 'uncertain' and task['issue'] is None
             and task['hazard'] == 'Session placement/model/agent drift'
@@ -155,16 +207,9 @@ def timestamp(value):
 
 def inference_held(db, row, client):
     # A non-verified task always holds its task/unit/worktree/branch/session evidence
-    # in the ledger. Its *inference* reservation additionally ends only for a
-    # deliberately deferred, retained stopped attempt that is proven idle: the queued
-    # row explicitly in the deferred state (never for ready/active/blocked/absent
-    # queue records), terminal failure/interruption with known admission and delivery,
-    # no history gap, drift or foreign input, every continuation intent superseded, the
-    # session not natively active and without pending input/forms, and the retained
-    # tail still at the reconciled cursor (the same settled-tail proof as continuation
-    # planning). Missing any of that evidence keeps the conservative reservation. This
-    # releases inference capacity only; it never releases the worktree/branch/session
-    # guards.
+    # in the ledger. Explicit inference deferrals on blocked units are separate
+    # from deferred queue rows with superseded continuations. Recheck live
+    # activity and the retained tail before discounting either reservation.
     if (row['terminal'] == 'succeeded' and row['enqueued'] and row['delivered']
             and row['issue'] is None and row['hazard'] is None):
         try:
@@ -178,10 +223,16 @@ def inference_held(db, row, client):
     completed_hold = (row['state']=='completed' and row['terminal']=='succeeded'
                       and row['issue'] is None and row['hazard'] is None)
     moved = placement_hold(row)
-    if queued and queued['state']=='blocked' and (completed_hold or restarted_hold(row) or moved):
+    failed = failed_hold(db, row)
+    if queued and queued['state']=='blocked' and (completed_hold or restarted_hold(row) or moved or failed):
         held = db.execute("""SELECT detail FROM unit WHERE task_id=? AND stage='needs_review'
             AND fork_id IS NULL AND child_id IS NULL""",(row['id'],)).fetchone()
         receipt = json.loads(held[0]).get('inference_deferral',{}) if held else {}
+        if failed:
+            return not (receipt.get('failed_message') == row['message_id']
+                        and receipt.get('session') == row['session_id'] and receipt.get('cursor') == row['cursor']
+                        and type(receipt.get('through')) is int and receipt['through'] >= row['cursor']
+                        and settled_idle(client, {**dict(row), 'cursor': receipt['through']}))
         restart = receipt.get('restart')
         if receipt.get('moved') is True:
             receipt_matches_hold = moved
@@ -355,10 +406,11 @@ class Batch:
             self.save(task_id, 'deferred', reason)
         return self.status()
 
-    def defer_idle(self, task_id, reason, *, through=None, effects_through=None, moved_through=None, empty_shadow=False):
+    def defer_idle(self, task_id, reason, *, through=None, effects_through=None, moved_through=None,
+                   failed_through=None, empty_shadow=False):
         require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
-        require(sum(value is not None for value in (through,effects_through,moved_through)) <= 1,
-                'Select one held tail proof')
+        proofs = sum(value is not None for value in (through, effects_through, moved_through, failed_through))
+        require(proofs <= 1, 'Select one held tail proof')
         with self.lock():
             queued = self.d.db.execute("SELECT state,issue,spec FROM queued WHERE task_id=?", (task_id,)).fetchone()
             require(queued and (queued['state'] in ('active','blocked') or
@@ -367,7 +419,7 @@ class Batch:
             unit = self.life.unit(task_id)
             require(unit['stage'] in ('task','needs_review') and not unit['fork_id'] and not unit['child_id'],
                     "An unfinished learning unit cannot be deferred here")
-            if through is not None or effects_through is not None or moved_through is not None:
+            if proofs:
                 task = self.d.task(task_id)
                 require(queued['state']=='blocked' and unit['stage']=='needs_review', 'A separate review hold is required')
                 reg = json.loads(task['registry'])
@@ -381,7 +433,10 @@ class Batch:
                     proof = settled_placement_tail(client,task,through)
                 else:
                     self.d.check_binding(reg,client)
-                    if effects_through is not None:
+                    if failed_through is not None:
+                        through = failed_through
+                        proof = settled_failure_tail(self.d.db, client, task, through)
+                    elif effects_through is not None:
                         require(restarted_hold(task), 'An attributed completion followed by a held restart is required')
                         through = effects_through
                         proof = settled_restart_tail(self.d.db,client,task,through)
@@ -396,6 +451,8 @@ class Batch:
                     receipt['restart'] = task['run_start']
                 if moved_through is not None:
                     receipt['moved'] = True
+                if failed_through is not None:
+                    receipt['failed_message'] = task['message_id']
                 with self.d.atomic():
                     self.life.save(task_id,'needs_review',inference_deferral=receipt)
                 return {'task_id':task_id,'queue_state':'blocked','inference_deferral':receipt}
@@ -621,6 +678,7 @@ def main():
     held_tail.add_argument('--through', type=int, help='Exact tool-free follow-on cursor for a completed review hold')
     held_tail.add_argument('--effects-through', type=int, help='Exact closed restart cursor, preserving the effects hold')
     held_tail.add_argument('--moved-through', type=int, help='Exact idle moved-session cursor, preserving the placement hold')
+    held_tail.add_argument('--failed-through', type=int, help='Exact idle cursor after a reviewed transport failure')
     status = commands.add_parser("status")
     status.add_argument("--review-ready", action="store_true", help="Read-only unmerged frozen receipt handoff")
     status.add_argument("--repository", help="Target repository for --review-ready")
@@ -668,7 +726,7 @@ def main():
             result = batch.defer_pending(args.task_id, args.reason)
         elif args.command == 'defer-idle':
             result = batch.defer_idle(args.task_id, args.reason, through=args.through, effects_through=args.effects_through,
-                                      moved_through=args.moved_through)
+                                      moved_through=args.moved_through, failed_through=args.failed_through)
         elif args.command == "status":
             result = batch.status()
         elif args.command == "tick":
