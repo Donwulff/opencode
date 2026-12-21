@@ -140,6 +140,7 @@ class Autonomy:
         self.planning_input, self.compact_offline = self.local_options()
         self.archive_checks = {}
         self.retire_cursor = 0
+        self.retained_inputs = {}
         with self.d.atomic():
             self.d.db.execute('''CREATE TABLE IF NOT EXISTS autonomy_item (
                 policy TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL,
@@ -544,7 +545,7 @@ class Autonomy:
                 continue
         return None
 
-    def worker_registrations(self):
+    def worker_registrations(self, *, retirement=False):
         explicit = set(self.c['workers'])
         managed = Path(self.c['managed_worktrees']) if self.c.get('managed_worktrees') else None
         common = (git(self.c['repository'],'rev-parse','--path-format=absolute','--git-common-dir')
@@ -556,9 +557,13 @@ class Autonomy:
             owned = (managed and root.is_relative_to(managed) and root != managed
                      and root != Path(self.c['repository']) and root.is_dir()
                      and root.resolve()==root and reg['common']==common
-                     and reg['connection']==self.c['connection'] and reg['model']==self.c['model'])
+                     and reg['connection']==self.c['connection']
+                     and (reg['model']==self.c['model'] or
+                          (retirement and root.parent == Path(self.c['root'])
+                           and reg['model']['providerID'] == self.c['model']['providerID'])))
             binding = (root,reg['session_id'])
-            if (row['name'] in explicit or owned) and binding not in seen:
+            named = row['name'] in explicit and (not retirement or reg['model']==self.c['model'])
+            if (owned or named) and binding not in seen:
                 seen.add(binding)
                 yield row['name'], reg
 
@@ -595,6 +600,43 @@ class Autonomy:
         return (any(assignment_uses(root, json.loads(row[0])) for row in consumers)
                 or any(assignment_uses(root, {'text': row[0]}) for row in intake))
 
+    def prior_model_checkouts(self, snapshot, ancestors):
+        """Only this policy's proven, integrated offline workers may cross a model change."""
+        verified = {r['task_id']: r['final_commit'] for r in snapshot['ready_receipts']
+                    if r['verified_delivery'] and r['final_commit'] in ancestors
+                    and r.get('proof_kind') == 'git_scope' and r.get('purpose') != 'shadow_review'}
+        offline = {row[0] for row in self.d.db.execute(
+            """SELECT task_id FROM autonomy_item WHERE policy=? AND task_id IS NOT NULL
+               AND json_extract(payload,'$.kind') IN ('fixture','offline')""", (self.c['id'],))}
+        tips = {}
+        held = set()
+        for task in snapshot['tasks']:
+            root, key = task['worktree'], task['task_id']
+            if (key not in verified or key not in offline or task['worktree_reserved']
+                    or task.get('has_issue') or task.get('has_hazard')):
+                held.add(root)
+            else:
+                tips.setdefault(root, set()).add(verified[key])
+        return {root: heads for root, heads in tips.items() if root not in held}
+
+    @staticmethod
+    def outstanding_inputs(snapshot, common, ancestors):
+        return {(r['base'], r['final_commit']) for r in snapshot['ready_receipts']
+                if r.get('common') == common and r['verified_delivery']
+                and r.get('proof_kind') == 'git_scope' and r['final_commit'] not in ancestors}
+
+    def outstanding_uses(self, root, inputs):
+        repo = self.c['repository']
+        for base, tip in inputs:
+            paths = git(repo, 'diff', '--name-only', '-z', base, tip).decode().split('\0')[:-1]
+            if not paths:
+                continue
+            result = subprocess.run(['git', '--literal-pathspecs', '-C', repo, 'grep', '--threads=1',
+                                     '-I', '-F', '-q', '-e', root, tip, '--', *paths])
+            if result.returncode != 1:
+                return True
+        return False
+
     def retire_surplus(self, snapshot):
         """Reclaim clean integrated checkouts; Git retains the branch and evidence."""
         repo = self.c['repository']
@@ -615,17 +657,25 @@ class Autonomy:
         for t in snapshot['tasks']:
             seen.setdefault(t['worktree'],[]).append(t['task_id'])
         eligible = []
-        for _,reg in self.worker_registrations():
+        prior = self.prior_model_checkouts(snapshot, ancestors)
+        for _,reg in self.worker_registrations(retirement=True):
             root = reg['worktree']
             path = Path(root)
             if (root in busy or root in self.c['protected_worktrees'] or root == repo or path == managed
                     or not path.is_relative_to(managed) or path.resolve() != path
                     or not completed.issuperset(seen.get(root,())) or heads.get(reg['branch']) not in ancestors):
                 continue
+            if reg['model'] != self.c['model']:
+                if (heads.get(reg['branch']) not in prior.get(root, ())
+                        or self.retained_inputs.get(root) == target):
+                    continue
             eligible.append(reg)
         demand = self.d.db.execute("SELECT count(*) FROM autonomy_item WHERE policy=? AND state='pending'",
                                    (self.c['id'],)).fetchone()[0]
-        if len({reg['worktree'] for reg in eligible}) <= demand:
+        # Only compatible checkouts can satisfy current intake.
+        if len({r['worktree'] for r in eligible if r['model']==self.c['model']}) <= demand:
+            eligible = [r for r in eligible if r['model'] != self.c['model']]
+        if not eligible:
             return
         journal = Path(self.c['root'])/'retirement-receipts.jsonl'
         records = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
@@ -650,21 +700,43 @@ class Autonomy:
         refs = reference_heads()
         if refs[0] != target:
             return
+        older = reg['model'] != self.c['model']
+        if older:
+            # Cache holds only. A changed target must be inspected again.
+            if tracked_checkout_input(repo, target, root):
+                self.retained_inputs[root] = target
+                return
+            inputs = self.outstanding_inputs(snapshot, reg['common'], ancestors)
+            if self.outstanding_uses(root, inputs):
+                return
         with self.batch.lock():
+            current = report(self.d.path, include_outcomes=False)
             if root in self.prepared_worktrees() or any(t['worktree']==root and t['worktree_reserved']
-                                                       for t in report(self.d.path, include_outcomes=False)['tasks']):
+                                                       for t in current['tasks']):
+                return
+            if older and (heads[reg['branch']] not in self.prior_model_checkouts(current, ancestors).get(root, ())
+                          or inputs != self.outstanding_inputs(current, reg['common'], ancestors)):
                 return
             if self.checkout_input(root, target, refs[1:]):
                 return
             try:
                 local = identity(root)
                 if (local['status'] or local['branch']!=reg['branch'] or local['head'] not in ancestors
-                        or local['common']!=reg['common']):
+                        or local['common']!=reg['common'] or local['head']!=heads[reg['branch']]):
                     return
                 self.d.check_lease(local)
-                client = self.d.client_factory(reg['connection'])
-                self.d.check_binding(reg,client)
-                if not (self.activity(root) and client.idle(reg['session_id']) and identity(root)==local):
+                registrations = [reg]
+                if older:
+                    registrations = [json.loads(row[0]) for row in self.d.db.execute(
+                        "SELECT snapshot FROM registry WHERE json_extract(snapshot,'$.worktree')=?", (root,))]
+                    if reg not in registrations:
+                        return
+                for binding in registrations:
+                    client = self.d.client_factory(binding['connection'])
+                    self.d.check_binding(binding,client)
+                    if not client.idle(binding['session_id']):
+                        return
+                if not self.activity(root) or identity(root)!=local:
                     return
             except (DispatchError,OSError):
                 return

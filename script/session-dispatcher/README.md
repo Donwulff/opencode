@@ -1251,5 +1251,10 @@ review. The observer clears eligible checkouts between queue polls. It removes
 them without force and records their retained branches, exact commits and
 discarded cache paths. It takes current unassigned demand into account without
 a fixed spare target.
+Retirement also considers previous models under the same policy root, provider
+and connection. Every task must be a verified integrated offline or fixture
+delivery of this policy. Unintegrated delivery references keep the checkout.
+The original session must still match its registration. These checkouts
+cannot satisfy pending demand or become workers for the new model.
 Admission reuses a compatible checkout first and can create one for the task
 when measured disk resources and inference capacity permit.

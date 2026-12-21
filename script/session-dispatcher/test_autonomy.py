@@ -167,6 +167,50 @@ class AutonomyTests(unittest.TestCase):
         self.c['protected_worktrees'] = [str(root)]
         self.assertIsNone(self.auto.worker({'tasks':[],'ready_receipts':[]}))
 
+    def test_prior_model_retirement_is_separate_from_reuse(self):
+        worker = self.aroot/'prior'
+        self.git('worktree','add','-b','prior',str(worker))
+        tip = self.git('rev-parse','prior')
+        self.api.session(worker,'ses_prior')
+        self.approve('prior','ses_prior',worker)
+        self.c.update(managed_worktrees=str(self.aroot), reuse_ref='refs/heads/fixture', workers=[],
+                      model={**self.c['model'],'id':'new-model'}, podman_socket=str(self.root/'socket'))
+        self.assertEqual(list(self.auto.worker_registrations()), [])
+        self.assertEqual([n for n,_ in self.auto.worker_registrations(retirement=True)], ['prior'])
+        task = {'worktree':str(worker),'task_id':'old','worktree_reserved':False}
+        receipt = {'task_id':'old','final_commit':tip,'verified_delivery':True,'proof_kind':'git_scope'}
+        snapshot = {'tasks':[task], 'ready_receipts':[receipt]}
+        self.assertIsNone(self.auto.retire_surplus(snapshot))  # No policy history.
+        self.auto.add(self.item('old-job'),'operator-policy')
+        self.auto.save('old-job','completed',{},'old')
+        self.dispatcher.db.execute("UPDATE autonomy_item SET payload=json_set(payload,'$.kind','native') WHERE task_id='old'")
+        self.assertIsNone(self.auto.retire_surplus(snapshot))
+        self.dispatcher.db.execute("UPDATE autonomy_item SET payload=json_set(payload,'$.kind','fixture') WHERE task_id='old'")
+        self.auto.add(self.item('pending-job'),'operator-policy')
+        self.c['protected_worktrees'] = [str(worker)]
+        self.assertIsNone(self.auto.retire_surplus(snapshot))
+        self.c['protected_worktrees'] = []
+        self.assertFalse(self.auto.prior_model_checkouts(dict(snapshot,tasks=[dict(task,has_issue=True)]),{tip}))
+        self.assertFalse(self.auto.prior_model_checkouts(snapshot,set()))
+        self.assertFalse(self.auto.prior_model_checkouts(dict(snapshot,tasks=[dict(task,worktree_reserved=True)]),{tip}))
+        # A delivery off the target branch can still require this exact checkout.
+        (self.repo/'consumer.txt').write_text(str(worker))
+        self.git('add','consumer.txt')
+        self.git('commit','-m','Consumer')
+        consumer = self.git('rev-parse','HEAD')
+        self.assertTrue(self.auto.outstanding_uses(str(worker), {(tip,consumer)}))
+        self.c['reuse_ref']='refs/heads/prior'
+        held = dict(snapshot,ready_receipts=[receipt,dict(receipt,task_id='other',base=tip,
+                    common=str(self.repo/'.git'),final_commit=consumer)])
+        with patch('autonomy.host_mount_paths',return_value=(set(),set())), patch('autonomy.report',return_value=snapshot):
+            self.assertIsNone(self.auto.retire_surplus(held))
+            self.api.sessions['ses_prior']['info']['model']['id']='drift'
+            self.assertIsNone(self.auto.retire_surplus(snapshot))
+            self.api.sessions['ses_prior']['info']['model']['id']='fixture'
+            self.assertEqual(self.auto.retire_surplus(snapshot)['head'],tip)
+        self.assertFalse(worker.exists())
+        self.assertEqual(self.git('rev-parse','prior'),tip)
+
     def test_retirement_distinguishes_provenance_caches_and_artifact_inputs(self):
         import py_compile
         managed = self.root/'runs'
