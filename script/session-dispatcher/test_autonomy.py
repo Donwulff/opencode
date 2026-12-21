@@ -613,6 +613,37 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(detail['rejected'],['Parent assignment forbids follow-ups'])
         self.assertEqual(db.execute('SELECT count(*) FROM autonomy_item').fetchone()[0],1)
 
+    def test_managed_intake_binds_after_integration_without_starving_ready_work(self):
+        self.git('branch','main',self.c['base'])
+        self.c.update(managed_worktrees=str(self.aroot), reuse_ref='refs/heads/main', backlog=1)
+        self.auto.add(self.item('parent'),'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        def row(key):
+            return self.dispatcher.db.execute('SELECT * FROM autonomy_item WHERE key=?',(key,)).fetchone()
+        parent = row('parent')['task_id']
+        self.assertEqual(row('parent')['state'],'queued',dict(row('parent')))
+        _,tip = self.finish(parent,[])
+        edge = {'task':parent, 'when':'integrated'}
+        self.auto.add(self.item('wait-for-main',[edge]),'operator-policy')
+        self.auto.add(self.item('independent'),'operator-policy')
+        self.auto.tick()
+        waiting = row('wait-for-main')
+        self.assertEqual(waiting['state'],'pending')
+        self.assertIsNone(waiting['task_id'])
+        self.assertIn(parent,json.loads(waiting['detail'])['wait'])
+        self.assertEqual(row('independent')['state'],'queued')
+        self.assertFalse(self.batch.dependencies.intake_wait([dict(edge,when='approved')]))
+        self.git('update-ref','refs/heads/main',tip)
+        self.assertTrue(self.auto.ready_to_prepare(waiting))
+        self.c['backlog'] = 2
+        self.auto.tick()
+        queued = row('wait-for-main')
+        self.assertEqual(queued['state'],'queued')
+        self.assertEqual(self.batch.dependencies.states(queued['task_id'])[0]['state'],'satisfied')
+        self.assertEqual(json.loads(queued['payload'])['dependencies'],[edge])
+        self.assertTrue(self.auto.ready_to_prepare({'state':'enqueue_wait'}))
+
     def test_native_followup_waits_for_its_own_parent_integration(self):
         self.git('branch','main',self.c['base'])
         self.c.update(reuse_ref='refs/heads/main', native_profiles={'private-cycle':'Only ordinary isolated transactions'},

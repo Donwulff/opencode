@@ -1030,6 +1030,19 @@ class Autonomy:
             return 'outside_window'
         return self.batch.gate(self.c['pool'], at)
 
+    def ready_to_prepare(self, row):
+        """Keep conditional work in intake until it needs a worker."""
+        if row['state'] != 'pending' or row['task_id'] is not None:
+            return True  # Never rebind a prepared session.
+        try:
+            item = json.loads(row['payload'])
+            wait = self.batch.dependencies.intake_wait(item['dependencies'])
+        except (DispatchError, OSError, ValueError, KeyError, TypeError) as error:
+            wait = 'prerequisite inspection: ' + str(error)[:250]
+        if wait and json.loads(row['detail']).get('wait') != wait:
+            self.save(row['key'], 'pending', {'wait':wait})
+        return not wait
+
     def _tick(self):
         at = datetime.now(timezone.utc)
         snapshot = report(self.d.path, include_outcomes=False)
@@ -1056,6 +1069,8 @@ class Autonomy:
         if len(pending) >= self.c['backlog']: return {'state':'backlog_ready'}
         rows = self.d.db.execute("SELECT * FROM autonomy_item WHERE policy=? AND state IN ('pending','enqueue_wait') "
                                  "ORDER BY state='enqueue_wait' DESC,source='planner',rowid", (self.c['id'],)).fetchall()
+        if self.c.get('managed_worktrees'):
+            rows = [row for row in rows if self.ready_to_prepare(row)]
         if not rows and pending:
             return {'state':'backlog_ready'}
         if not rows and self.task_budget_reached():

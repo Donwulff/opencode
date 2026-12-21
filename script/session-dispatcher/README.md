@@ -795,6 +795,13 @@ Status includes each edge's waiting/blocked reason and retained admission proof.
 Unknown future task IDs wait; cycles (including forward-reference cycles) and
 duplicate/invalid edges are rejected. Failed/deferred prerequisites hold their
 descendants; unrelated work continues under unchanged resource reservations.
+Managed intake waits for verified results and required Git ancestry before
+reserving a worker. Waiting items keep their original work keys, references
+and dependencies. They consume no ready slot. At preparation the current
+pool policy selects the model. Explicit approval still requires a frozen
+request. Prepared and queued work retains its original model and all
+dependency checks run again before admission.
+
 Definitions are immutable and included in idempotency checks. Satisfied commit
 pins are appended as data to the submitted prompt and covered by its existing
 prompt hash; the task's approved base is unchanged. To change an

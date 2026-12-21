@@ -96,6 +96,34 @@ class Dependencies:
                  'learning': detail.get('learning')}
         return 'satisfied', '', {'fingerprint': digest(basis), 'commit': proof['commit'], 'final_commit': final}
 
+    def integration_result(self, task_id, ref, basis):
+        state, reason = 'satisfied', ''
+        task = self.d.task(task_id)
+        common = json.loads(task['registry'])['common']
+        git = ['git', '--git-dir', common]
+        head = subprocess.run(git + ['rev-parse', '--verify', ref + '^{commit}'], capture_output=True, text=True)
+        if head.returncode:
+            state, reason = 'waiting', 'Integration target ref unavailable'
+        else:
+            head = head.stdout.strip()
+            ancestor = subprocess.run(git + ['merge-base', '--is-ancestor', basis['final_commit'], head], capture_output=True)
+            if ancestor.returncode:
+                state, reason = ('waiting', 'Final task/learning commit not integrated') if ancestor.returncode == 1 else ('blocked', 'Git integration evidence unavailable')
+            else:
+                basis = {**basis, 'target_commit': head, 'ref': ref}
+        return state, reason, basis
+
+    def intake_wait(self, dependencies):
+        # Approval is tied to a concrete request hash. Prepare that request
+        # only after the parent result and all integration edges are ready.
+        for edge in normalize(dependencies):
+            state, reason, basis = self.result(edge['task'])
+            if state == 'satisfied' and edge['when'] == 'integrated':
+                state, reason, _ = self.integration_result(edge['task'], edge['ref'], basis)
+            if state != 'satisfied':
+                return f"prerequisite {edge['task']}: {reason}"
+        return None
+
     def states(self, task_id):
         queued, rows = self.edges(task_id)
         values = []
@@ -109,19 +137,7 @@ class Dependencies:
                 continue
             state, reason, basis = self.result(row['prerequisite_id'])
             if state == 'satisfied' and row['requirement'] == 'integrated':
-                task = self.d.task(row['prerequisite_id'])
-                common = json.loads(task['registry'])['common']
-                git = ['git', '--git-dir', common]
-                head = subprocess.run(git + ['rev-parse', '--verify', row['target_ref'] + '^{commit}'], capture_output=True, text=True)
-                if head.returncode:
-                    state, reason = 'waiting', 'Integration target ref unavailable'
-                else:
-                    head = head.stdout.strip()
-                    ancestor = subprocess.run(git + ['merge-base', '--is-ancestor', basis['final_commit'], head], capture_output=True)
-                    if ancestor.returncode:
-                        state, reason = ('waiting', 'Final task/learning commit not integrated') if ancestor.returncode == 1 else ('blocked', 'Git integration evidence unavailable')
-                    else:
-                        basis = {**basis, 'target_commit': head, 'ref': row['target_ref']}
+                state, reason, basis = self.integration_result(row['prerequisite_id'], row['target_ref'], basis)
             if state == 'satisfied' and row['requirement'] == 'approved':
                 approval = json.loads(row['approval']) if row['approval'] else None
                 if not approval or approval['fingerprint'] != basis['fingerprint'] or approval['request_hash'] != queued['request_hash']:
