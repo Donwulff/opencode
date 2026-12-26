@@ -18,6 +18,7 @@ import { CommandGuard } from "../command-guard.js"
 export const View = Schema.Struct({
   id: Automation.ID,
   name: Schema.String,
+  sessionID: Automation.Info.fields.sessionID.annotate({ description: "The Session that created it, if any." }),
   trigger: Automation.Trigger,
   tz: Schema.String,
   status: Automation.Status,
@@ -93,7 +94,7 @@ export const Plugin = {
         editor.namespace({
           name: "automation",
           description:
-            "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server pushes an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.",
+            "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server sends an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.",
         })
         editor.add({
           name: "create",
@@ -121,14 +122,23 @@ export const Plugin = {
           options: { namespace: "automation", codemode: true },
           execute: ({ id, ...changes }, context) =>
             owned(id, context.sessionID).pipe(
-              Effect.andThen(automations.update({ id, ...changes }, Permission.invocation(context))),
+              // Decoding drops unknown keys, so a call like `{ id, prompt }` would otherwise save nothing and report success.
+              Effect.andThen(
+                Object.values(changes).some((value) => value !== undefined)
+                  ? automations.update({ id, ...changes }, Permission.invocation(context))
+                  : Effect.fail(
+                      new Automation.InvalidError({
+                        reason: `No changes given. Pass at least one of ${Object.keys(Automation.Update.fields).join(", ")}; a prompt goes under action, like { type: "prompt", prompt }.`,
+                      }),
+                    ),
+              ),
               Effect.map(changed("Updated")),
               Effect.mapError(failure),
             ),
         })
         editor.add({
           name: "list",
-          description: "List this project's automations with their status and next run, and the current time.",
+          description: "List this project's automations.",
           input: Schema.Struct({}),
           output: ListOutput,
           options: { namespace: "automation", codemode: { idempotent: true } },
@@ -224,6 +234,7 @@ function summary(view: View) {
     view.expires && `expires ${view.expires}`,
     view.timeout && `timeout ${view.timeout}`,
     action,
+    view.sessionID && `created by ${view.sessionID}`,
     view.lastOutput && `output: ${JSON.stringify(clip(view.lastOutput))}`,
   ]
     .filter(Boolean)
@@ -284,6 +295,7 @@ function toView(info: Automation.Info): View {
   return {
     id: info.id,
     name: info.name,
+    sessionID: info.sessionID,
     trigger: info.trigger,
     tz: info.tz,
     action: info.action,

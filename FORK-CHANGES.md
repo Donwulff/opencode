@@ -1,6 +1,6 @@
 # Fork Changes: donwulff/opencode
 
-## OpenCode 2 review at upstream `8f354321a5`
+## OpenCode 2 review at upstream `d269e018b6`
 
 Start with [the merge guide](specs/merging-upstream.md) for active callers and
 repeatable checks. Use [the coverage notes](SECURITY-ANALYSIS.md) when deciding
@@ -8,10 +8,10 @@ what the controls protect. The older feature index below describes V1.
 
 | Capability | Current purpose and limits |
 | --- | --- |
-| URL checks, provider restrictions and shell isolation | Keep policy decisions close to the operation. Shared search registration covers five built-ins. Console search and Voice have separate transports. Optional Linux shell isolation covers Shell service launches. These controls do not establish deployment-wide network isolation. |
+| URL checks, provider restrictions and shell isolation | Keep policy decisions close to the operation. Shared search registration covers six built-ins. Console search and Voice have separate transports. Optional Linux shell isolation covers Shell service launches. These controls do not establish deployment-wide network isolation. |
 | Audit and provenance | Audit records selected decisions. The opt-in provenance plugin records tool and session activity for later analysis. Keep the two streams separate and check storage, retention and preview settings where deployed. |
 | Local models | `providers.<id>.autodiscover` reads a compatible model list when a base URL is configured. Discovery infers defaults, so check the real model's context and tool support. The project llama-slot helper is optional and uses its own HTTP client. |
-| Foreground models | `settings.shell.background: false` keeps calls serial per session and stops timed-out commands. Inference sharing an endpoint and cache affinity queues through response consumption. This trades parallelism for predictable backend use. Restart recovery can still reattach a shell in the background. |
+| Foreground models | `settings.shell.background: false` keeps calls serial per session, rejects persistent shells and stops timed-out commands. Inference sharing an endpoint and cache affinity queues through response consumption. This trades parallelism for predictable backend use. Restart recovery can still reattach a shell in the background. |
 | Prompt control | A provider's `system_prompt` overrides model templates. Explicit agent system text wins. Plan uses upstream V2 instructions. See the optional customization below. |
 | Commands | `/prompt` reports configured values. `/review` is built in. `/learn` and `/provenance` are project commands. Delivered command metadata drives the guards. The TUI submits an exact registered command on acceptance. |
 | Retry and malformed tool calls | Keep upstream retry scheduling and the fork's 61-second provider hint and session override caps. Keep string enum repair and JSON hints for malformed names. Fixture results do not measure token savings or success rates on a particular model. |

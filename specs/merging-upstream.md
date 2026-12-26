@@ -203,10 +203,10 @@ Paths in this table are relative to `packages/core/src` unless qualified.
 | Instructions                   | `config/plugin/instruction.ts`; preserve upstream glob/home-path handling, watchers, explicit sources, and reload caching; check policy before fetch and evict denied cached content                                          |
 | Skills                         | `config/plugin/skill.ts` passes security into `skill/discovery.ts` for catalog and file downloads                                                                                                                             |
 | Console Library                | `plugin/provider/opencode.ts` checks skill bundle URLs against the latest Location config before shared-cache reads and downloads, rejects redirects, and sanitizes inline instructions                                        |
-| Search                         | Five providers declare endpoints to `plugin/websearch/provider.ts` before execution, including TinyFish initialization. Console search has its own gate in `plugin/provider/opencode.ts`                                                                  |
-| Fetch                          | `tool/plugin/webfetch.ts` checks before I/O and sanitizes output; `tool/plugin/image-generate.ts` checks reference URLs before download; `codemode/fetch.ts` checks the latest Location policy before permission/transport    |
+| Search                         | Six providers declare endpoints to `plugin/websearch/provider.ts` before execution, including TinyFish initialization. Console search has its own gate in `plugin/provider/opencode.ts`                                                                  |
+| Fetch                          | `codemode/fetch.ts` checks the latest Location policy before permission and on redirects. Image and video tools check reference URLs before download or provider use.    |
 | Voice                          | `voice.ts` gates OpenAI, OpenCode-hosted GPT-Live, xAI, and Gemini Live setup requests with Location config; do not rely on provider registry filtering                                                                       |
-| Provider restriction/discovery | `plugin/provider/restrict.ts`, `plugin/provider/autodiscover.ts`, and registrations in `plugin/internal.ts`; restriction remains guarded against plugin removal                                                               |
+| Provider restriction/discovery | `plugin/provider/restrict.ts`, `plugin/provider/autodiscover.ts`, `plugin/provider/discovery.ts`, and registrations in `plugin/internal.ts`; restriction remains guarded against plugin removal                                                               |
 | Catalog                        | `models-dev.ts` guard and registration in `config.ts`; bundled snapshot now exists and can remain usable with network refresh disabled                                                                                        |
 | Shell                          | `shell.ts` must call `shell/sandbox.ts` before Environment spawn; tool/plugin/shell keeps command guard and post-approval audit                                                                                               |
 | Command restrictions           | `session/command.ts`, `session/prompt.ts`, Schema, inbox/projector and SessionStore preserve `command`; `file-write.ts` guards edit/write, and shell/patch/subagent/image-generation/artifact tools call `tool/command-guard.ts` |
@@ -216,7 +216,7 @@ Paths in this table are relative to `packages/core/src` unless qualified.
 The [security analysis](../SECURITY-ANALYSIS.md) documents coverage limits. Neither
 URL hooks nor shell namespacing cover every V2 network/process path.
 
-## Current merge boundaries at `8f354321a5`
+## Current merge boundaries at `d269e018b6`
 
 - The five model optimizers are upstream code. Register `ProviderPromptPlugin` once
   after them and before identity. Test an unknown model, replacement and append
@@ -240,7 +240,9 @@ URL hooks nor shell namespacing cover every V2 network/process path.
 - Keep foreground decisions with request preparation, job promotion and shell
   start/wait. The direct upstream ten-minute cap is a wait before backgrounding.
   A foreground-only direct call stops at its requested timeout instead. Code Mode
-  timeouts stop the command. The new flag permits up to two hours. Reattachment
+  timeouts stop the command. Foreground-only models cannot start persistent shells
+  and retain a two-hour Code Mode cap. Other models follow upstream Code Mode
+  semantics, including zero for no timeout. Reattachment
   after restart remains a separate behavior. Keep the inference lock around
   stream consumption. AI SDK routes need the configured backend because their
   API URL is synthetic.

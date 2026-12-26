@@ -342,7 +342,7 @@ it.live("scheduled code uses session capabilities after one-time approval", () =
           type: "code",
           args: server.url.href,
           code: `
-              const file = Bun.file(path.resolve("fixture.txt"))
+              const file = Bun.file("fixture.txt")
               const files = await new Bun.Glob("*.txt").scan()
               await Bun.write("result.txt", await file.text())
               const text = await (await fetch(args)).text()

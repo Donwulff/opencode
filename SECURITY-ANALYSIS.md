@@ -26,16 +26,15 @@ Paths below are relative to `packages/core/src` unless stated otherwise.
 
 | Surface                   | Active enforcement                                                                                                              | Limits                                                                                                                                                                                 |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `webfetch`                | `tool/plugin/webfetch.ts` checks the initial URL and redirect targets against Location policy before requesting them and sanitizes converted text | Response size is bounded to 5 MiB.                                                                                                    |
 | Image reference downloads | `tool/plugin/image-generate.ts` checks input image URLs before permission and download                                          | Initial URL only; redirects and image inference transport remain outside this gate.                                                                                                    |
-| Code Mode HTTP requests   | `codemode/fetch.ts` checks the latest Location URL policy before permissions and transport on the initial URL and every redirect | Arbitrary HTTP methods are supported.                                                                                                 |
+| Code Mode HTTP requests   | `codemode/fetch.ts` checks the latest Location URL policy before permissions and transport on the initial URL and every redirect | Arbitrary HTTP methods are supported. Response bodies are streamed without text sanitization.                                                                                                 |
 | Artifact tools            | `tool/plugin/artifact.ts` blocks create/update/delete during `/review` and `/learn`                                             | Requires `experimental.artifacts`; provider plugins can publish remotely and remain executable trust inputs.                                                                           |
-| Built-in web search       | Exa, Parallel, Firecrawl, Tavily, TinyFish, and Console-hosted search check their endpoint before sending queries               | Console search checks redirect destinations and strips credentials across origins. Search snippets are not sanitized. Other providers and third-party plugins need separate redirect review. |
+| Built-in web search       | Exa, Parallel, Perplexity, Firecrawl, Tavily, TinyFish, and Console-hosted search check their endpoint before sending queries               | Console search checks redirect destinations and strips credentials across origins. Search snippets are not sanitized. Other providers and third-party plugins need separate redirect review. |
 | TinyFish authentication   | The URL check precedes credential use, MCP initialize, initialized notification, and search                                     | Preserve that order when merging handshake changes.                                                                                                                                    |
 | Remote instructions       | `config/plugin/instruction.ts` checks URLs and strips Unicode tag/zero-width characters before caching content                  | Config reload checks policy again. A denied URL loses its cached copy; an allowed URL with a failed fetch can retain the last good copy. Local instruction files remain trusted input. |
 | Remote skill discovery    | `config/plugin/skill.ts` passes effective security settings to `skill/discovery.ts`; the catalog and file downloads are checked | Skill paths are also checked for traversal and cross-origin references. Redirects remain a gap.                                                                                        |
 | Console Library           | `plugin/provider/opencode.ts` checks the initial URL and redirect origins for skill downloads, rechecks those origins on shared-cache hits, and sanitizes inline instructions | Instructions arrive in the Console config response, whose request remains outside the URL gate. |
-| Provider discovery        | `plugin/provider/autodiscover.ts` checks the model-list endpoint before requesting it                                           | Discovery protection is distinct from model inference transport.                                                                                                                       |
+| Provider discovery        | `plugin/provider/autodiscover.ts` and `plugin/provider/discovery.ts` check model-list destinations                                           | Provider-specific discovery plugins and inference transport have separate paths.                                                                                                                       |
 | Provider availability     | `plugin/provider/restrict.ts` disables unconfigured providers when requested and checks provider `settings.baseURL`             | Providers without that setting, model-specific endpoint overrides, and arbitrary transport calls are not comprehensively covered. This is a registry filter, not a network firewall.   |
 | Model catalog refresh     | Config registers the `models-dev.ts` guard; it honors URL policy and `models_dev_enabled`                                       | The guard is process-global, installed by Location config; last registration wins. Startup before registration and multiple Locations are not a strong isolation boundary.             |
 | Voice session setup       | `voice.ts` wraps the AI HTTP client with `Security.assertUrl` for the actual setup URL                                        | Covers OpenAI, OpenCode-hosted GPT-Live, xAI, and Gemini Live setup. Subsequent client media/WebSocket traffic is outside the server's URL checker.                                    |
@@ -137,10 +136,10 @@ traffic. This source review does not validate the running container's firewall.
 ## Content and logging limits
 
 `Security.sanitizeForLLM` removes U+E0000–U+E007F and U+200B–U+200D/U+FEFF from
-webfetch text and remote instructions. HTML-to-Markdown conversion omits comments
-and active elements. These are narrow content mitigations: visible adversarial
-instructions, search snippets, repository instructions, and shell output can still
-influence the model. Raw HTML output is not equivalent to a sanitized DOM.
+remote instructions. Upstream removed the standalone webfetch tool and its
+HTML-to-Markdown conversion. Code Mode fetch returns the response body as supplied.
+Visible adversarial instructions, search snippets, repository instructions, and
+shell output can still influence the model.
 
 Audit JSONL is written under `Global.Path.data/audit.jsonl`. Provenance uses
 `Global.Path.state/provenance/` by default. URLs, commands, previews, and errors may
@@ -160,7 +159,7 @@ these URL gates.
 
 Identity discovery and token exchange, gateway integrations, artifact provider
 uploads and the optional project llama-slot tool are separate outbound paths.
-The five built-in HTTP search providers check their declared endpoint at the
+The six built-in HTTP search providers check their declared endpoint at the
 shared registration helper before provider execution. This check covers the
 initial endpoint. It does not impose a universal transport policy.
 
