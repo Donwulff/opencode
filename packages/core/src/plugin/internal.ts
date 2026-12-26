@@ -275,6 +275,11 @@ const pre = [
   WebSearchTool.Plugin,
   WriteTool.Plugin,
   WarmingPlugin.Plugin,
+  // After built-in skill plugins and before external plugins, so plugin `skill.transform` callbacks see disk and MCP
+  // skills while `ConfigPolicyPlugin` in `post` still enforces `skill.use` rules last.
+  ConfigSkillPlugin.CompatibilityPlugin,
+  ConfigSkillPlugin.Plugin,
+  McpSkillPlugin.Plugin,
 ] as const satisfies readonly InternalPlugin[]
 
 const post = [
