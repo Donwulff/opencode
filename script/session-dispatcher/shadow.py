@@ -85,7 +85,12 @@ class Shadow:
     def capture(self, task_id, *, target=None, kind='forward'):
         with self.lock(): return self._capture(task_id,target=target,kind=kind)
 
-    def _capture(self, task_id, *, target=None, kind='forward'):
+    def recover_oversize(self, task_id, policy_id):
+        """One new preparation identity, only before any session-create intent."""
+        with self.lock():
+            return self._capture(task_id, recovery=policy_id)
+
+    def _capture(self, task_id, *, target=None, kind='forward', recovery=None):
         require(kind in ('forward', 'cold_replay'), 'Unknown shadow mode')
         receipt = next((r for r in report(self.c['database'], include_outcomes=False)['ready_receipts'] if r['task_id'] == task_id), None)
         require(receipt and receipt.get('purpose') not in ('shadow_review','planning') and receipt['verified_delivery']
@@ -94,8 +99,29 @@ class Shadow:
                 'Shadow receipt belongs to another project')
         case_id = digest(([self.c['campaign']] if self.c.get('campaign') else []) + [task_id, receipt['final_commit']])[:24]
         existing = next((x for x in self.cases() if x['id'] == case_id), None)
+        previous = None
+        if recovery is not None:
+            row = self.d.db.execute("SELECT detail FROM autonomy_seen WHERE policy=? AND task_id=?",
+                                    (recovery, 'shadow-error-' + task_id)).fetchone()
+            require(row and json.loads(row[0]).get('error') in (
+                'Oversized archive member', 'Narrow oversized evidence; never truncate it'),
+                'Require an exact oversized preparation failure')
+            require(existing and existing['stage']=='preparing' and existing['kind']=='forward'
+                    and existing['source_task']==task_id and existing['source_commit']==receipt['final_commit']
+                    and existing['shadow_task']=='shadow-'+case_id and 'base' not in existing
+                    and 'input_hash' not in existing and 'reference' not in existing
+                    and Path(existing['directory'])==self.root/case_id
+                    and (self.root/case_id).is_dir() and not (self.root/case_id).is_symlink()
+                    and not any(os.path.lexists(self.root/case_id/f) for f in ('.git','input.json'))
+                    and not self.d.db.execute("SELECT 1 FROM queued WHERE task_id=?", (existing['shadow_task'],)).fetchone()
+                    and not self.d.db.execute("SELECT 1 FROM registry WHERE name=?", (existing['shadow_task'],)).fetchone()
+                    and not self.d.db.execute("SELECT 1 FROM task WHERE id=?", (existing['shadow_task'],)).fetchone(),
+                    'Prior preparation is not provably before session creation')
+            previous, target = case_id, existing['target_commit']
+            case_id = digest([previous, 'direct-inputs-v1'])[:24]
+            existing = next((x for x in self.cases() if x['id']==case_id), None)
         if existing:
-            return existing  # Interrupted setup stays held: no filesystem/native-effect replay.
+            return existing  # An existing attempt, including an uncertain POST, is never replayed.
         require(self.c['max_cases'] is None or len(self.cases()) < self.c['max_cases'], 'Shadow case budget reached')
         if self.c.get('continuous'):
             at = datetime.now(timezone.utc)
@@ -112,6 +138,8 @@ class Shadow:
         case = {'id':case_id, 'source_task':task_id, 'source_commit':receipt['final_commit'], 'target_commit':target,
                 'kind':kind, 'session_id':sid, 'shadow_task':task, 'directory':str(directory),
                 'stage':'preparing', 'advisory_only':True}
+        if previous:
+            case['prior_preparation'] = previous
         self.save(case)  # Durable intent BEFORE local preparation and the one native session-create POST.
         directory.mkdir(mode=0o700)
         total, pins, exported, origins = 0, {}, set(), {}
@@ -155,7 +183,10 @@ class Shadow:
             exported.add(path)
             origins[path] = origin
             put('evidence/'+path,blob)
-            if path.endswith('.md') and depth < 1:
+            # A linked project index can point to every archived build ever
+            # recorded. Freeze all direct inputs, but follow links only from
+            # the submitted delivery. Recovery keeps direct inputs only.
+            if path.endswith('.md') and depth < 1 and path in paths and not previous:
                 for link in re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)', blob.decode(errors='replace')):
                     if ':' in link or link.startswith('/'): continue
                     parts = list(PurePosixPath(path).parent.parts)
@@ -182,6 +213,9 @@ class Shadow:
                 'declared_dependencies':assignment.get('dependencies',[]),
                 'missing_reference_paths':sorted(set(missing)), 'scope':'Integrating this unit as a record is distinct from release approval.',
                 'limits':'Bounded frozen reference closure; state missing context. Reference judgment is excluded.'}
+        body['link_scope'] = 'direct inputs only' if previous else 'one hop from submitted files only'
+        if previous:
+            body['prior_preparation'] = previous
         write_json(directory/'input.json',body)
         case['input_hash'] = digest(body)
         subprocess.run(['git','init','-q','-b','shadow-'+case_id,str(directory)],check=True,capture_output=True)

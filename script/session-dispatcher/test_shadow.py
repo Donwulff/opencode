@@ -116,6 +116,49 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(body['file_origins']['dependency.json'],origin)
         self.assertEqual((root/'evidence/dependency.json').read_text(),'{"version": 1}\n')
 
+    def test_oversize_preparation_is_recovered_once_without_replaying_session_creation(self):
+        from autonomy import Autonomy
+        Autonomy(self.dispatcher, {})
+        db = self.dispatcher.db
+        with patch('shadow.evidence_blob', return_value=(b'x'*(8*1024*1024+1),False)):
+            with self.assertRaisesRegex(DispatchError,'Narrow oversized'):
+                self.capture()
+        before, = self.shadow.cases()
+        self.assertEqual(self.api.creates, [])
+        def retry():
+            return self.shadow.recover_oversize('doc-1','fixture')
+        with self.assertRaisesRegex(DispatchError,'exact oversized'):
+            retry()
+        db.execute('INSERT INTO autonomy_seen VALUES (?,?,?,?)',('fixture','shadow-error-doc-1',
+                   'old',json.dumps({'error':'Oversized archive member'})))
+        self.shadow.save(dict(before, stage='creating_session'))
+        with self.assertRaisesRegex(DispatchError,'provably before'):
+            retry()
+        self.shadow.save(before)
+        after = retry()
+        self.assertEqual(after['stage'],'queued')
+        self.assertEqual(after['prior_preparation'], before['id'])
+        self.assertEqual(after['target_commit'], before['target_commit'])
+        self.assertEqual(after, retry())
+        self.assertIn(before, self.shadow.cases())
+        self.assertEqual(len(self.api.creates),1)
+
+    def test_linked_history_is_not_a_direct_archive_input(self):
+        from autonomy import Autonomy
+        self.git('checkout','target')
+        (self.repo/'index.md').write_text('[archive](history.tar.gz)')
+        (self.repo/'history.tar.gz').write_bytes(b'not an archive')
+        self.git('add','index.md','history.tar.gz')
+        self.git('commit','-m','Reference an unrelated build')
+        origin = self.git('rev-parse','HEAD')
+        Autonomy(self.dispatcher, {})
+        self.dispatcher.db.execute('INSERT INTO autonomy_item VALUES (?,?,?,?,?,?,?,?)',
+            ('fixture','frozen','{}','completed','doc-1','operator-policy',
+             json.dumps({'reference_origins':{'index.md':origin}}),self.until))
+        root = Path(self.capture()['directory'])
+        self.assertTrue((root/'evidence/index.md').is_file())
+        self.assertFalse((root/'evidence/history.tar.gz').exists())
+
     def test_lost_session_create_is_not_replayed_or_recreated(self):
         self.api.lose_create=True
         with self.assertRaises(DispatchError):self.capture()
