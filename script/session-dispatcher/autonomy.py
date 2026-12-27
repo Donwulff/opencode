@@ -953,9 +953,20 @@ class Autonomy:
         if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='integration'").fetchone():
             interrupted = {row[0] for row in self.d.db.execute(
                     "SELECT task_id FROM integration WHERE id GLOB 'archive_*' AND stage='merging'").fetchall()}
-        return [r for r in snapshot['ready_receipts'] if r['common']==common and r['verified_delivery']
-                and r['proof_kind']=='git_scope' and r['task_id'] in eligible
-                and (r['final_commit'] not in ancestors or r['task_id'] in interrupted)]
+        from integrate import archive_closures
+        closed = archive_closures(repo, target)
+        candidates = []
+        for r in snapshot['ready_receipts']:
+            task = r['task_id']
+            if (r['common'] != common or not r['verified_delivery'] or r['proof_kind'] != 'git_scope'
+                    or task not in eligible or r['final_commit'] in ancestors and task not in interrupted):
+                continue
+            if task in closed and task not in interrupted:
+                if closed[task] != (r['task_commit'], r['final_commit']):
+                    self.archives.append({'task_id':task,'stage':'held','issue':'Inspect project closure pins'})
+                continue
+            candidates.append(r)
+        return candidates
 
     def archive_ready(self, candidates, cases):
         from integrate import Integration

@@ -112,6 +112,23 @@ class IntegrationTests(unittest.TestCase):
         case['result']['issues'] = []
         return task, directory, source, branch, case, content
 
+    def test_archive_rechecks_project_closure_on_the_actual_target(self):
+        task, directory, tip, branch, case, _ = self.evidence()
+        path = self.target/'integration/closed-without-adoption.tsv'
+        path.parent.mkdir(exist_ok=True)
+        for final, error in ((tip, 'closed without adoption'), ('0'*40, 'closure pins')):
+            path.write_text(f'{task}\t{tip}\t{final}\n')
+            self.target_git('add', str(path))
+            self.target_git('commit','-m','Record a project closure')
+            before = self.target_git('rev-parse','HEAD')
+            with self.assertRaisesRegex(DispatchError, error):
+                self.gate.archive(task, self.target, branch, case)
+            self.assertEqual(self.target_git('rev-parse','HEAD'), before)
+            self.assertFalse((self.target/directory).exists())
+        path.write_text(f'other\t{tip}\t{tip}\n')
+        self.target_git('commit','-am','Keep only an unrelated closure')
+        self.assertEqual(self.gate.archive(task, self.target, branch, case)['stage'],'merged')
+
     def test_scratch_failure_never_reserves_target(self):
         task, _, _, branch, case, _ = self.evidence()
         with patch('integrate.archive_tree',side_effect=DispatchError('index full')):

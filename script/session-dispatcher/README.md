@@ -1180,6 +1180,13 @@ needed inside its exact `integration/TASK_ID/` directory. Archive verification
 checks every file against the artifact manifest. The review must match the frozen delivery and return a
 routine assessment without issues, escalation or disagreement. Planning
 records use the exact two-file envelope and current proposal validation.
+If the target tracks `integration/closed-without-adoption.tsv`, each line
+contains the task ID, task commit and final commit separated by tabs.
+Exact closures leave automatic archive selection. Changed or duplicate
+pins hold the affected delivery for inspection. Integration rechecks the
+committed record under lock before a new archive. A closure cannot hide
+an interrupted merge or approve a dependency.
+
 Git preserves the original task and learning ancestry. The target retains its
 existing guidance and the archive receipt grants no qualification or prerequisite
 approval. Uncertain merge effects remain held. Continuous shadow mode accepts

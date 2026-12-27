@@ -19,6 +19,19 @@ from lifecycle import Lifecycle
 import review
 
 
+def archive_closures(repo, target):
+    """Project dispositions at this exact target can only withhold archival."""
+    path = 'integration/closed-without-adoption.tsv'
+    if not git(repo, 'ls-tree', target, '--', path):
+        return {}
+    pins = {}
+    for line in git(repo, 'cat-file', 'blob', target+':'+path).decode().splitlines():
+        task, *tips = line.split('\t')
+        valid = len(tips) == 2 and all(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', h) for h in tips)
+        pins[task] = tuple(tips) if valid and task not in pins else None
+    return pins
+
+
 def archive_record(repo, task_id, base, task_tip, final_tip, planning):
     """Validate a new task-local evidence directory and its frozen bytes."""
     require(re.fullmatch(r'[A-Za-z0-9_-]{1,80}',task_id), 'Invalid evidence task ID')
@@ -371,6 +384,12 @@ class Integration:
             if subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',tip,target['head']],
                               capture_output=True).returncode==0:
                 return {'stage':'already_integrated'}
+            # Recheck after scheduling under the integration lock. An interrupted
+            # attempt above must still reconcile its actual effects.
+            closed = archive_closures(target_root, target['head'])
+            if task_id in closed:
+                require(closed[task_id] == (proof['commit'], tip), 'Inspect project closure pins')
+                raise DispatchError('Delivery closed without adoption')
             review_pin = None
             if not planning:
                 require(case and case['stage']=='complete' and case['source_task']==task_id

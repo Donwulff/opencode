@@ -287,6 +287,19 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual([r['task_id'] for r in self.auto.archive_candidates({'ready_receipts':receipts})],
                          ['current-fixture','prior-fixture'])
 
+        path = self.repo/'integration/closed-without-adoption.tsv'
+        path.parent.mkdir(exist_ok=True)
+        self.auto.archives = []
+        receipts[0].update(task_commit='a'*40, final_commit='b'*40)
+        path.write_text('current-fixture\t'+'a'*40+'\t'+'b'*40+'\n')
+        self.git('add',str(path))
+        self.git('commit','-m','Close only the current fixture')
+        self.assertEqual(self.auto.archive_candidates({'ready_receipts':receipts}), [receipts[1]])
+        self.assertFalse(self.auto.archives)
+        receipts[0]['final_commit'] = 'c'*40
+        self.assertEqual(self.auto.archive_candidates({'ready_receipts':receipts}), [receipts[1]])
+        self.assertEqual(self.auto.archives[0]['task_id'], 'current-fixture')
+
     def test_managed_planning_pins_updated_roadmap_without_repeating_unchanged_work(self):
         self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture', reuse_only=True)
         with patch.object(self.auto, 'worker', return_value=None):
