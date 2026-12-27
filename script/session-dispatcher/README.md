@@ -854,7 +854,8 @@ remain recorded. The pool rechecks liveness and the event tail at admission;
 new activity or an unavailable session API restores the execution reservation.
 Use a separate assignment for any replacement work.
 
-For a blocked original execution ending in `provider.transport`, use
+For a blocked original execution ending in `provider.transport` or with matching
+`provider.invalid-request` errors on the final step and execution, use
 `batch.py --db LEDGER defer-idle TASK --failed-through CURSOR --reason REASON`
 after reviewing the failure and any tool or background effects. Supply the
 current native watermark. The command checks up to 2,048 retained events

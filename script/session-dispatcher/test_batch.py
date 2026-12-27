@@ -653,6 +653,29 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(self.batch.availability('gpu', self.at), 'capacity')
         self.assertEqual(len(self.api.posts), 1)
 
+    def test_invalid_request_releases_only_reviewed_idle_inference(self):
+        self.enqueue()
+        self.batch.tick(self.at)
+        sid = "ses_fixture"
+        self.api.finish(terminal=None)
+        error = {"type": "provider.invalid-request"}
+        self.api.append(sid, "session.step.failed", error=error)
+        self.api.append(sid, "session.execution.failed", error=error)
+        self.batch.tick(self.at)
+        task = dict(self.dispatcher.task("doc-1"))
+        self.assertEqual(self.batch.availability("gpu", self.at), "capacity")
+        result = self.batch.defer_idle("doc-1", "Reviewed", failed_through=task["cursor"])
+        self.assertEqual(result["queue_state"], "blocked")
+        self.assertEqual(dict(self.dispatcher.task("doc-1")), task)
+        self.assertIsNone(self.batch.availability("gpu", self.at))
+        self.api.append(sid, "session.execution.started")
+        self.assertEqual(self.batch.availability("gpu", self.at), "capacity")
+
+    def test_invalid_request_needs_matching_execution_error(self):
+        self.failed({"type": "provider.invalid-request"})
+        with self.assertRaises(DispatchError):
+            self.batch.defer_idle("doc-1", "Mismatch", failed_through=self.dispatcher.task("doc-1")["cursor"])
+
     def test_transport_failure_checks_history_tools_and_exact_read_tail(self):
         self.enqueue()
         self.batch.tick(self.at)

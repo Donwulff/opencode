@@ -124,7 +124,7 @@ def failed_hold(db, task):
 
 
 def settled_failure_tail(db, client, task, through):
-    """Release inference only for one original execution ending in a transport failure."""
+    """Release inference only for one original execution ending in a settled provider failure."""
     require(failed_hold(db, task), 'An original failed delivery without continuation is required')
     sid, cursor = task['session_id'], task['cursor']
     start = json.loads(task['registry'])['cursor']
@@ -157,10 +157,13 @@ def settled_failure_tail(db, client, task, through):
     end = control[-1]['durable']['seq']
     # Sequences start at start + 1. The preceding step must explain this failure.
     step = events[end - start - 2]
+    cause = step['data'].get('error', {}).get('type')
+    invalid = (cause == 'provider.invalid-request'
+               and control[-1]['data'].get('error', {}).get('type') == cause)
     require(end <= cursor and step['type'] == 'session.step.failed'
-            and step['data'].get('error', {}).get('type') == 'provider.transport'
+            and (cause == 'provider.transport' or invalid)
             and all(e['type'] == 'session.viewed' for e in events[end - start:]),
-            'Expected a terminal transport failure followed only by read acknowledgements')
+            'Expected a terminal transport or matching invalid-request failure followed only by read acknowledgements')
     require(settled_idle(client, {**dict(task), 'cursor': through}), 'Failed session changed')
     return digest(events)
 
