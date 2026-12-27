@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,21 @@ import time
 from dispatch import Dispatcher, DispatchError, digest, encoded, git, identity, now, require
 from lifecycle import Lifecycle
 import review
+
+
+def pinned_identity(repo):
+    """For an explicitly pinned coordinator target, preserve unrelated ordinary files."""
+    target = identity(repo)
+    require(not git(repo, 'status', '--porcelain', '--untracked-files=no'), 'Archive target has tracked changes')
+    saved = {}
+    for raw in git(repo, 'ls-files', '--others', '--exclude-standard', '-z').split(b'\0')[:-1]:
+        path = Path(repo)/os.fsdecode(raw)
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode), 'Require regular untracked files')
+        # Never inspect file contents or follow symlinks. The archive adds a new
+        # directory, and any existing path at that destination is a conflict.
+        saved[raw] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return dict(target, preserved=saved)
 
 
 def archive_closures(repo, target):
@@ -80,7 +96,7 @@ def archive_record(repo, task_id, base, task_tip, final_tip, planning):
     return directory, files
 
 
-def archive_tree(target, head, directory, source):
+def archive_tree(target, head, directory, source, *, closure=None):
     """Build the tree before reserving a merge. No ref or real index is changed."""
     with tempfile.TemporaryDirectory(prefix='dispatcher-archive-', dir=target['git_dir']) as scratch:
         def index(*args):
@@ -94,6 +110,18 @@ def archive_tree(target, head, directory, source):
             return result.stdout.decode().strip()
         index('read-tree',head)
         index('read-tree','--prefix='+directory+'/',source+':'+directory)
+        if closure is not None:
+            # Append only coordinator-verified pins to an existing regular register.
+            path = 'integration/closed-without-adoption.tsv'
+            repo = target['worktree']
+            require(git(repo,'ls-tree',head,'--',path).startswith(b'100644 blob '),
+                    'Missing regular project closure register')
+            prior = git(repo, 'cat-file', 'blob', head+':'+path)
+            require(not prior or prior.endswith(b'\n'), 'Invalid project closure register ending')
+            data = prior + ('\t'.join(closure)+'\n').encode()
+            oid = subprocess.run(['git','-C',repo,'hash-object','-w','--stdin'],input=data,
+                                 capture_output=True,check=True).stdout.decode().strip()
+            index('update-index','--cacheinfo','100644',oid,path)
         return index('write-tree')
 
 
@@ -329,12 +357,13 @@ class Integration:
         except (DispatchError,OSError,subprocess.TimeoutExpired) as error:
             return self.public(self.save(item['id'],'uncertain',receipt={'issue':str(error),'automatic_retry':False}))
 
-    def archive_inputs(self, task_id, target_root, target_ref):
+    def archive_inputs(self, task_id, target_root, target_ref, expected_target=None):
         task = self.d.task(task_id)
         unit = self.life.unit(task_id)
         source = json.loads(task['registry'])
-        target = identity(target_root)
-        require(not target['status'] and target['common']==source['common']
+        target = identity(target_root) if expected_target is None else pinned_identity(target_root)
+        require(expected_target is None or target['head'] == expected_target, 'Archive target changed after selection')
+        require((expected_target is not None or not target['status']) and target['common']==source['common']
                 and target['worktree']!=source['worktree'], 'Archive target is not the clean pinned branch')
         require(target['branch']==target_ref, 'Archive target branch changed')
         self.target_available(target, task)
@@ -357,10 +386,11 @@ class Integration:
         iid = 'archive_'+digest([task_id,tip,target['branch']])[:32]
         return task, target, proof, tip, iid
 
-    def archive(self, task_id, target_root, target_ref, case=None, *, planning=False):
+    def archive(self, task_id, target_root, target_ref, case=None, *, planning=False, expected_target=None, closure=None):
         """Archive an approved evidence record. Never accept a release prerequisite."""
         with self.lock():
-            task, target, proof, tip, iid = self.archive_inputs(task_id,target_root,target_ref)
+            inspect = identity if expected_target is None else pinned_identity
+            task, target, proof, tip, iid = self.archive_inputs(task_id,target_root,target_ref,expected_target)
             previous = self.d.db.execute('SELECT stage FROM integration WHERE id=?',(iid,)).fetchone()
             if previous:
                 item = self.item(iid)
@@ -402,9 +432,34 @@ class Integration:
             directory, files = archive_record(target_root,task_id,proof['base'],proof['commit'],tip,planning)
             require(not os.path.lexists(Path(target_root)/directory)
                     and not git(target_root,'ls-tree',target['head'],'--',directory), 'Evidence path already exists')
-            tree = archive_tree(target,target['head'],directory,proof['commit'])
+            if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='autonomy_item'").fetchone():
+                repair = self.d.db.execute("""SELECT key FROM autonomy_item WHERE task_id=?
+                    AND key GLOB 'local-repair-*'""", (task_id,)).fetchone()
+                require(not repair or closure and repair[0] == 'local-repair-' + closure[0],
+                        'Local repair requires an exact coordinator disposition')
+            if closure is not None:
+                parent, original, final = closure
+                require(expected_target and not planning and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', parent)
+                        and parent != task_id and parent not in closed and 'resolution.json' in files
+                        and all(re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', h) for h in (original,final)),
+                        'Invalid closure for replacement archive')
+                prior = self.life.unit(parent)
+                require(prior['stage']=='ready' and self.d.task(parent)['state']=='verified'
+                        and prior['detail']['task_commit']==original and prior['detail']['final_commit']==final
+                        and not prior['detail'].get('coordinator_disposition')
+                        and subprocess.run(['git','-C',target_root,'merge-base','--is-ancestor',final,
+                                            expected_target],capture_output=True).returncode==1,
+                        'Original delivery changed or already settled')
+                require(self.d.db.execute("""SELECT 1 FROM queue_dependency WHERE task_id=?
+                        AND prerequisite_id=? AND requirement='verified'""",(task_id,parent)).fetchone()
+                        and not self.d.db.execute("""SELECT 1 FROM queue_dependency d JOIN queued q
+                        ON d.task_id=q.task_id WHERE d.prerequisite_id=? AND q.state='pending'""",
+                        (parent,)).fetchone(), 'Replacement parent or consumer changed')
+            tree = archive_tree(target,target['head'],directory,proof['commit'],closure=closure)
             snapshot = {'source':tip,'target':target['head'],'directory':directory,
                         'files':files,'review':review_pin,'purpose':'evidence_archive'}
+            if closure is not None:
+                snapshot['closed_without_adoption'] = closure
             self.d.db.execute("INSERT INTO integration VALUES (?,?,?,?,?,?,'merging',?,NULL,NULL,?,?)",
                     (iid,task_id,encoded({'kind':'evidence_archive'}),task['worktree'],task['branch_key'],
                      target['worktree'],encoded(snapshot),now(),now()))
@@ -413,10 +468,10 @@ class Integration:
                            'Archive verified delivery '+task_id+'\n\nOpenCode-Integration: '+iid).decode().strip()
                 snapshot.update(commit=commit,tree=tree)
                 self.save(iid,'merging',snapshot=snapshot)
-                require(identity(target_root)==target and not os.path.lexists(Path(target_root)/directory),
+                require(inspect(target_root)==target and not os.path.lexists(Path(target_root)/directory),
                         'Archive target changed before integration')
                 completed=subprocess.run(['git','-C',target_root,'merge','--ff-only',commit],capture_output=True,timeout=120)
-                require(completed.returncode==0 and identity(target_root)=={**target,'head':commit},
+                require(completed.returncode==0 and inspect(target_root)=={**target,'head':commit},
                         'Archive fast-forward did not finish at the verified merge commit')
                 return self.public(self.save(iid,'merged',receipt=self.archive_receipt(task_id,snapshot)))
             except (DispatchError,OSError,subprocess.TimeoutExpired) as error:

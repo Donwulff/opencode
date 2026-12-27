@@ -1187,6 +1187,15 @@ pins hold the affected delivery for inspection. Integration rechecks the
 committed record under lock before a new archive. A closure cannot hide
 an interrupted merge or approve a dependency.
 
+For a coordinator archive pinned to an exact target head, unrelated untracked
+regular files may remain. Tracked edits, symlinks, destination collisions
+and changes to the untracked identities still stop integration. Ordinary
+observer archives retain the clean-target requirement. A `local-repair-*`
+delivery requires the coordinator to validate its resolution and supply
+the matching original pins. The existing closure register and the new
+delivery directory then advance in one merge. The original delivery
+stays outside target ancestry. Independent review still applies.
+
 Git preserves the original task and learning ancestry. The target retains its
 existing guidance and the archive receipt grants no qualification or prerequisite
 approval. Uncertain merge effects remain held. Continuous shadow mode accepts

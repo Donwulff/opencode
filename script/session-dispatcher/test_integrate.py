@@ -86,17 +86,22 @@ class IntegrationTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch('review.shutil.which', return_value='/fixture/codex'):
             return review.run(self.dispatcher, key, planned, runner=runner, escalate=escalate)
 
-    def evidence(self):
+    def evidence(self, *, replacement=False):
         task = 'record-1'
         directory = 'integration/'+task
         record = self.repo/directory
         self.policy['wait_seconds'] = 0
-        self.dispatcher.submit(task,'worker','Retain this evidence record.',[directory+'/README.md',
-                               directory+'/artifact-sha256.json'],learning=self.policy)
+        members = {'README.md':b'Frozen ordinary evidence.\n'}
+        if replacement:
+            members['resolution.json'] = b'{}'
+        self.dispatcher.submit(task,'worker','Retain this evidence record.',
+                               [directory+'/'+name for name in (*members,'artifact-sha256.json')],learning=self.policy)
         record.mkdir(parents=True)
-        content = b'Frozen ordinary evidence.\n'
-        (record/'README.md').write_bytes(content)
-        (record/'artifact-sha256.json').write_text(json.dumps({'files':{'README.md':hashlib.sha256(content).hexdigest()}}))
+        content = members['README.md']
+        for name, blob in members.items():
+            (record/name).write_bytes(blob)
+        (record/'artifact-sha256.json').write_text(json.dumps({'files':{name:hashlib.sha256(blob).hexdigest()
+                                                                     for name,blob in members.items()}}))
         self.git('add',directory)
         self.git('commit','-m','Fixture evidence','-m','OpenCode-Task: '+task)
         source = self.git('rev-parse','HEAD')
@@ -128,6 +133,72 @@ class IntegrationTests(unittest.TestCase):
         path.write_text(f'other\t{tip}\t{tip}\n')
         self.target_git('commit','-am','Keep only an unrelated closure')
         self.assertEqual(self.gate.archive(task, self.target, branch, case)['stage'],'merged')
+
+    def test_pinned_archive_protects_untracked_target_inputs(self):
+        task, directory, source, branch, case, _ = self.evidence()
+        local = self.target/'unrelated'
+        local.write_bytes(b'local bytes')
+        with self.assertRaisesRegex(DispatchError, 'clean pinned'):
+            self.gate.archive(task, self.target, branch, case)
+        def advance(head=self.target_base):
+            return self.gate.archive(task, self.target, branch, case, expected_target=head)
+        with self.assertRaisesRegex(DispatchError, 'target changed'):
+            advance(source)
+        self.target_git('add', 'unrelated')
+        with self.assertRaisesRegex(DispatchError, 'tracked changes'):
+            advance()
+        self.target_git('restore', '--staged', 'unrelated')
+        link = self.target/'link'
+        link.symlink_to(local)
+        with self.assertRaisesRegex(DispatchError, 'regular'):
+            advance()
+        link.unlink()
+        (self.target/directory).mkdir(parents=True)
+        conflict = self.target/directory/'README.md'
+        conflict.write_text('local')
+        with self.assertRaisesRegex(DispatchError, 'already exists'):
+            advance()
+        self.assertEqual(conflict.read_text(), 'local')
+        conflict.unlink()
+        (self.target/directory).rmdir()
+        self.assertEqual(advance()['stage'], 'merged')
+        self.assertEqual(local.read_bytes(), b'local bytes')
+        self.assertEqual(self.target_git('status','--porcelain'), '?? unrelated')
+
+    def test_replacement_and_exact_closure_move_together(self):
+        task, directory, source, branch, case, _ = self.evidence(replacement=True)
+        register = self.target/'integration/closed-without-adoption.tsv'
+        register.parent.mkdir(exist_ok=True)
+        register.write_bytes(b'')
+        self.target_git('add', str(register))
+        self.target_git('commit','-m','Initialize project register')
+        head = self.target_git('rev-parse','HEAD')
+        original = self.git('commit-tree',self.git('rev-parse','HEAD^{tree}'),'-p',self.target_base,'-m','old')
+        pins = ('older',original,original)
+        db = self.dispatcher.db
+        db.execute('CREATE TABLE IF NOT EXISTS queue_dependency(task_id,prerequisite_id,requirement)')
+        db.execute('CREATE TABLE IF NOT EXISTS queued(task_id,state)')
+        db.execute("CREATE TABLE autonomy_item(task_id,key)")
+        db.execute("INSERT INTO autonomy_item VALUES (?, 'local-repair-older')", (task,))
+        with self.assertRaisesRegex(DispatchError,'exact coordinator disposition'):
+            self.gate.archive(task, self.target, branch, case)
+        db.execute("INSERT INTO queue_dependency VALUES (?, 'older','verified')",(task,))
+        get_unit, get_task = self.gate.life.unit, self.dispatcher.task
+        unit = dict(stage='ready',detail=dict(task_commit=original,final_commit=original))
+        def archive():
+            return self.gate.archive(task,self.target,branch,case,expected_target=head,closure=pins)
+        with patch.object(self.gate.life,'unit',side_effect=lambda t: unit if t=='older' else get_unit(t)), \
+             patch.object(self.dispatcher,'task',side_effect=lambda t: dict(state='verified') if t=='older' else get_task(t)):
+            db.execute("INSERT INTO queued VALUES (?, 'pending')", (task,))
+            with self.assertRaisesRegex(DispatchError, 'consumer'):
+                archive()
+            self.assertEqual(self.target_git('rev-parse','HEAD'),head)
+            db.execute("UPDATE queued SET state='ready'")
+            self.assertEqual(archive()['stage'],'merged')
+        self.assertEqual(register.read_text(),'\t'.join(pins)+'\n')
+        self.assertTrue((self.target/directory/'resolution.json').is_file())
+        self.assertEqual(self.target_git('show','-s','--format=%P','HEAD').split(),[head,source])
+        self.assertNotIn(original,self.target_git('rev-list','HEAD').splitlines())
 
     def test_scratch_failure_never_reserves_target(self):
         task, _, _, branch, case, _ = self.evidence()
