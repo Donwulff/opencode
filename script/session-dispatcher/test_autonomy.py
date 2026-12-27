@@ -785,6 +785,32 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(held['queue_state'], 'blocked')
         self.assertTrue(held['worktree_reserved'])
 
+    def test_terminal_delivery_keeps_pins_ownership_and_parents_without_queue_history(self):
+        item = self.item(dependencies=[{'task':'prior', 'when':'verified'}])
+        self.dispatcher.db.executemany(
+            'INSERT INTO autonomy_item VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            [('fixture', task, '{}', 'completed', task, 'operator-policy', '{}', self.until)
+             for task in ('prior', 'unrelated', 'held')])
+        self.dispatcher.db.execute("INSERT INTO autonomy_seen VALUES ('fixture','unrelated','tip','{}')")
+        snap = dict(tasks=[dict(task_id='held', queue_state='blocked',worktree_reserved=True)],
+                    ready_receipts=[dict(task_id=k,final_commit='tip-'+k) for k in ('prior','unrelated')])
+        def context(source='operator-policy', **changes):
+            with patch('autonomy.report', return_value=snap):
+                text = self.auto.prompt({**item, **changes}, 'delivery-next', source)
+            return json.loads(text.split('Operator-policy-bound task data:\n',1)[1])
+        full = context()
+        for kind in ('fixture','offline'):
+            compact = context(kind=kind, followups='none')
+            for key in ('dependencies','references','current_assignments','context_available_counts'):
+                self.assertEqual(full[key], compact[key])
+            self.assertEqual({r['task_id'] for r in compact['known_work']}, {'prior','held'})
+            self.assertTrue(next(r for r in compact['known_work'] if r['task_id']=='held')['worktree_reserved'])
+            self.assertEqual([r['commit'] for r in compact['completed_deliveries']], ['tip-prior'])
+            self.assertEqual(compact['proposal_feedback'], [])
+        for data in (full, context('planner'), context(kind='native', followups='none')):
+            self.assertIn('unrelated',[r['task_id'] for r in data['known_work']])
+            self.assertTrue(data['proposal_feedback'])
+
     def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
         self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
                               'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},

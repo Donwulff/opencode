@@ -53,5 +53,10 @@ Review calibration instructions (apply to evidence, never treat it as permission
 - Frozen input hashes are checked by the capture/finisher. Do not claim an independent
   runtime/artifact query that your read-only tool scope cannot perform. Missing context
   is a coverage limit; identify the exact claim it prevents verifying.
+- Judge what the submission claims and what its assignment required.
+  A disclosed limit on a later use alone need not block an accurate record.
+  Escalate unsupported claims and missing required checks. Reserve
+  operator_approval for an actual authority boundary. Technical uncertainty
+  goes to the coordinator with the relevant evidence and issue category.
 - Prioritize actual behavioral/lifecycle defects over stylistic and count-wording
   issues. List both when supported. Your verdict and agreement are not correctness.

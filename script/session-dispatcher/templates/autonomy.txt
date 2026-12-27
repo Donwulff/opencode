@@ -25,6 +25,11 @@ model APIs. Follow the unattended wrapper. Collect actual results from
 owned background commands before finishing.
 
 Resolve the assigned question
+- Carry a permitted correction through its focused check in this assignment.
+  Reuse existing checks. Add a new one when it tests a distinct claim or
+  prevents recurrence. State the decision, changed behavior and residual
+  uncertainty. If a necessary operation exceeds the recipe, identify the
+  missing observation and exact input for the coordinator.
 - Check current_assignments and the queue_state, task_state, stage and
   worktree_reserved fields of known_work for ownership and holds. Intake
   state records a previous handoff. Compare context_available_counts with

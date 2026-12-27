@@ -878,6 +878,14 @@ class Autonomy:
                 context[key] = []
             totals[key] = totals.get(key, len(context[key])) + len(entries)
         context['context_available_counts'] = totals
+        if source != 'planner' and item['kind'] in ('offline', 'fixture') and item.get('followups') == 'none':
+            # No proposal to deduplicate. Keep live ownership and the specific inputs
+            # to this delivery. Counts still describe the unfiltered snapshot.
+            parents = {edge['task'] for edge in item['dependencies']} | {source}
+            sections = [('current_assignments', live), ('known_work', current),
+                        ('completed_deliveries', [r for r in completed[::-1] if r['task'] in parents]),
+                        ('known_work', [r for r in historical if r['task_id'] in parents]),
+                        ('proposal_feedback', [r for r in feedback if r['task'] in parents])]
         remaining = MAX_TASK_TEXT_BYTES - len((prefix + encoded(context)).encode())
         require(remaining >= 0, 'Required autonomy instructions exceed the dispatcher task text limit')
         for key, entries in sections:
