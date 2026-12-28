@@ -76,6 +76,26 @@ class AutonomyTests(unittest.TestCase):
             self.auto.tick()
             self.assertEqual(self.dispatcher.db.execute('SELECT count(*) FROM autonomy_item').fetchone()[0],2)
 
+    def test_planner_tracks_linked_data_without_chasing_history(self):
+        self.managed_options()
+        (self.repo/'selection.md').write_text('[a](kit/manifest.json) [b](README.md) '
+            '[c](../outside.txt) [d](kit/alias.csv) [e](https://example.invalid/next.txt)')
+        folder=self.repo/'kit'
+        folder.mkdir()
+        (folder/'manifest.json').write_text('[]')
+        (folder/'alias.csv').symlink_to('manifest.json')
+        self.git('add','selection.md','kit')
+        self.git('commit','-m','Link selected roster')
+        snapshot={'tasks':[], 'ready_receipts':[]}
+        first,refs=self.auto.planning_key(snapshot)
+        self.assertEqual(refs,['selection.md','kit/manifest.json'])
+        (self.repo/'README.md').write_text('Old update')
+        self.git('commit','-am','History only')
+        self.assertEqual(self.auto.planning_key(snapshot)[0],first)
+        (folder/'manifest.json').write_text('[1]')
+        self.git('commit','-am','New selection data')
+        self.assertNotEqual(self.auto.planning_key(snapshot)[0],first)
+
     def test_selection_tracks_named_dependencies_and_native_results(self):
         self.managed_options()
         task = 'auto-' + 'a'*24
@@ -1104,6 +1124,33 @@ class AutonomyTests(unittest.TestCase):
         self.finish(second,[child]);self.auto.tick()
         row=self.dispatcher.db.execute("SELECT detail FROM autonomy_item WHERE key='consume-reviewed-export'").fetchone()
         self.assertEqual(json.loads(row[0])['reference_origins'],{child['references'][0]:tip})
+
+    def test_extra_repair_references_must_be_verified_parent_members(self):
+        for i in range(20):
+            (self.repo/('ref'+str(i))).write_text('input')
+        self.git('add','.')
+        self.git('commit','-m','Reference fixtures')
+        self.c['base']=self.git('rev-parse','HEAD')
+        self.approve()
+        self.auto.add(self.item('export-first'),'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        first=self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='export-first'").fetchone()[0]
+        tree,tip=self.finish(first,[])
+        key='local-repair-'+first
+        value=self.item(key,[{'task':first,'when':'verified'}])
+        path='integration/'+first+'/README.md'
+        refs=['ref'+str(i) for i in range(20)]
+        value.update(references=refs+[path],followups='none')
+        with self.assertRaises(DispatchError):
+            proposal(value,self.c)
+        for override in [dict(key='other'),dict(dependencies=[]),dict(references=refs+['another']),
+                         dict(references=refs+[path+'-unverified'])]:
+            with self.assertRaises(DispatchError):
+                self.auto.add({**value,**override},'operator-policy')
+        self.auto.add(value,'operator-policy')
+        row=self.dispatcher.db.execute("SELECT detail FROM autonomy_item WHERE key=?",(key,)).fetchone()
+        self.assertEqual(json.loads(row[0])['reference_origins'][path],tip)
 
     def test_planner_can_reference_a_declared_verified_dependency_output(self):
         self.auto.add(self.item('export-first'),'operator-policy');self.auto.tick();self.batch.tick(self.at)

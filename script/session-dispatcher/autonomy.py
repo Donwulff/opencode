@@ -120,7 +120,7 @@ def proposal(value, config, *, operator=False):
     require(value['kind'] not in config.get('native_profiles', {}) or value['scope'] in config.get('native_scopes', []),
             'Native scope requires explicit profile authorization')
     require(isinstance(value['objective'], str) and 40 <= len(value['objective']) <= 6000, 'Bounded concrete objective required')
-    require(isinstance(value['references'], list) and 1 <= len(value['references']) <= 20, 'Pinned references required')
+    require(isinstance(value['references'], list) and 1 <= len(value['references']) <= 60, 'Pinned references required')
     for path in value['references']:
         require(isinstance(path, str) and len(path) <= 300 and not PurePosixPath(path).is_absolute()
                 and '..' not in PurePosixPath(path).parts, 'Unsafe reference')
@@ -129,6 +129,18 @@ def proposal(value, config, *, operator=False):
         require(isinstance(dep, dict) and set(dep) == {'task', 'when'}
                 and isinstance(dep['task'], str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', dep['task'])
                 and dep['when'] in ('verified', 'integrated', 'approved'), 'Invalid prerequisite')
+    if len(value['references']) > 20:
+        # Keep the ordinary reference budget. A coordinator can also supply
+        # cited evidence from up to two already verified predecessors.
+        parents = [e['task'] for e in value['dependencies'] if e['when']=='verified']
+        require(operator and value.get('followups')=='none' and value['kind'] in ('offline','fixture')
+                and 1 <= len(parents)==len(value['dependencies']) <= 2
+                and value['key']=='local-repair-'+parents[0]
+                and len(set(value['references']))==len(value['references']),
+                'Extra inputs require a bounded coordinator repair')
+        counts = [sum(p.startswith('integration/'+t+'/') for p in value['references']) for t in parents]
+        require(len(set(parents))==len(parents) and max(counts)<=20
+                and len(value['references'])-sum(counts)<=20, 'Narrow repair inputs')
     return value
 
 
@@ -262,7 +274,22 @@ class Autonomy:
         if self.c.get('managed_worktrees'):
             commits.append(git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip())
         origins = {}
+        if len(value['references']) > 20:
+            for dep in value['dependencies']:
+                parent_id = dep['task']
+                parent = self.d.db.execute("""SELECT t.verification,u.detail FROM task t JOIN unit u
+                    ON t.id=u.task_id WHERE t.id=? AND t.state='verified' AND u.stage='ready'""",
+                    (parent_id,)).fetchone()
+                require(parent, 'Missing verified repair parent')
+                proof = json.loads(parent['verification'])
+                require(proof['kind']=='git_scope', 'Missing repair parent Git proof')
+                for path in value['references']:
+                    if path.startswith('integration/'+parent_id+'/'):
+                        require(path in proof['paths'], 'Repair input outside predecessor proof')
+                        origins[path] = json.loads(parent['detail'])['final_commit']
         for path in value['references']:
+            if path in origins:
+                continue
             for commit in commits:
                 result = subprocess.run(['git','-C',self.c['repository'],'cat-file','-e',commit+':'+path],capture_output=True)
                 if result.returncode == 0:
@@ -391,6 +418,24 @@ class Autonomy:
             # of pending consumers. Unrelated archive and planning churn is inert.
             refs = [self.planning_input]
             roadmap = git(repo, 'cat-file', 'blob', target + ':' + self.planning_input)
+            # A selected roster or manifest can change while the instructions
+            # stay identical. Only follow direct local data links, never indexes.
+            folder = PurePosixPath(self.planning_input).parent
+            links = {}
+            for name in re.findall(r'\]\(([A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:json|sha256|tsv|csv|txt))\)', roadmap.decode()):
+                path = str(folder / name)
+                if len(path) <= 300 and '..' not in PurePosixPath(path).parts and path != self.planning_input:
+                    links[path] = None
+            linked = {}
+            if links:
+                # The planning contract includes at most 20 paths, roadmap first.
+                names = list(links)[:19]
+                records = git(repo, 'ls-tree', '-z', target, '--', *names)
+                for record in records.split(b'\0')[:-1]:
+                    meta, path = record.decode().split('\t', 1)
+                    if meta.startswith(('100644 blob ', '100755 blob ')) and path in links:
+                        linked[path] = meta.split()[2]
+                refs.extend(path for path in names if path in linked)
             watched = set(re.findall(r'(?<![A-Za-z0-9_-])auto-[a-f0-9]{24}(?![A-Za-z0-9_-])',
                                      roadmap.decode()))
             native = self.c.get('native_profiles', {})
@@ -405,6 +450,8 @@ class Autonomy:
             inputs = [self.planning_input, digest(roadmap.decode()), edges,
                       self.c.get('native_scopes', []), self.c.get('operator_seed_scopes', []),
                       self.c.get('native_operator_seeds_only', False), self.c.get('native_profiles', {})]
+            if linked:
+                inputs.append(linked)
         else:
             inputs = [git(repo, 'rev-parse', target + ':' + path).decode().strip() for path in refs]
         integrated = [task for task, commit in progress if commit in ancestors]
@@ -864,7 +911,10 @@ class Autonomy:
                        'checkout patterns. Keep routine captures in private scratch through review. '
                        'Follow project retention rules for durable evidence and preserve failures.')
         if source == 'planner' and self.planning_input:
-            output += (' Use the pinned planning input as the active roadmap. Read the older plan '
+            output += (' Use the pinned planning input as the active roadmap. Additional references pin '
+                       'directly linked data. Check those inputs for unmet ordinary needs. A new task may '
+                       'implement a reusable fixture for a new check under existing permissions. Do not '
+                       'repeat satisfied work or treat a file change alone as a reason to run. Read the older plan '
                        'and handover only for relevant historical context.')
         prefix = (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
                   .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n')
