@@ -1124,11 +1124,19 @@ class Autonomy:
         ready = [r for r in candidates if r['purpose']=='planning' or r['task_id'] in by_source]
         if not ready or not self.activity(repo):
             return
+        # A dirty shared target holds every automatic archive. Check once
+        # per tick before competing with intake for the ledger per receipt.
+        # Integration still verifies the actual target under its own lock.
+        dirty = bool(identity(repo)['status'])
         integration = Integration(self.d)
         for r in ready:
             task = r['task_id']
             case = by_source.get(task)
             if case and (case.get('effective_assessment')!='routine' or case.get('disagreement')):
+                continue
+            if dirty:
+                self.archives.append({'task_id':task,'stage':'held','purpose':r['purpose'],
+                                      'issue':'Archive target has local changes'})
                 continue
             try:
                 result = integration.archive(task,repo,self.c['reuse_ref'],case,planning=r['purpose']=='planning')

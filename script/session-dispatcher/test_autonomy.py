@@ -289,6 +289,20 @@ class AutonomyTests(unittest.TestCase):
         self.assertTrue(assignment_uses(root,spec({**context,'objective':f'Read {root}/required.log'})))
         self.assertFalse(assignment_uses(root,spec({**context,'objective':f'Read {root}-sibling/required.log'})))
 
+    def test_dirty_target_skips_repeated_archive_locks_and_recovers(self):
+        self.managed_options()
+        self.auto.archives = []
+        rows = [dict(task_id='plan'+str(i), purpose='planning') for i in range(3)]
+        (self.repo/'local').write_text('preserve')
+        with patch('integrate.Integration.archive', return_value={'stage':'merged'}) as archive:
+            self.auto.archive_ready(rows, [])
+            archive.assert_not_called()
+            self.assertEqual([a['stage'] for a in self.auto.archives], ['held']*3)
+            self.git('add','local')
+            self.git('commit','-m','Account for local change')
+            self.auto.archive_ready(rows, [])
+            self.assertEqual(archive.call_count,3)
+
     def test_managed_archive_includes_reviewable_fixtures_and_explicit_prior_policies(self):
         self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture',
                       archive_scopes=['tests'], archive_prior_policies=['prior'],
