@@ -1214,6 +1214,34 @@ class AutonomyTests(unittest.TestCase):
         with self.assertRaisesRegex(DispatchError,'Missing verified repair parent'):
             self.auto.add(value,'operator-policy')
 
+    def test_twenty_inputs_allow_verified_supplement_only(self):
+        import hashlib
+        refs = ['input'+str(i) for i in range(20)]
+        for path in refs+['extra.log']:
+            (self.repo/path).write_bytes(b'current')
+        self.git('add','.')
+        self.git('commit','-m','Reference fixtures')
+        self.c['base']=self.git('rev-parse','HEAD')
+        self.approve()
+        self.auto.add(dict(self.item('original'),references=refs),'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        parent=self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE key='original'").fetchone()[0]
+        _,tip=self.finish(parent,[])
+        key='local-repair-'+parent
+        sha=hashlib.sha256(b'current').hexdigest()
+        member='integration/'+parent+'/README.md'
+        value=dict(self.item(key,[dict(task=parent,when='verified')]),followups='none',
+                   references=refs+[member,'extra.log'],repair_evidence={'extra.log':sha})
+        for evidence in ({}, {'extra.log':'0'*64},{'missing.log':sha},{member:sha},{refs[0]:sha}):
+            with self.assertRaises(DispatchError):
+                self.auto.add(dict(value,repair_evidence=evidence),'operator-policy')
+        with self.assertRaises(DispatchError):
+            proposal(value,self.c)
+        self.auto.add(value,'operator-policy')
+        row=self.dispatcher.db.execute("SELECT detail FROM autonomy_item WHERE key=?",(key,)).fetchone()
+        self.assertEqual(json.loads(row[0])['reference_origins']['extra.log'],tip)
+
     def test_extra_repair_references_must_be_verified_parent_members(self):
         for i in range(20):
             (self.repo/('ref'+str(i))).write_text('input')

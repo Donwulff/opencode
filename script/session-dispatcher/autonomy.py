@@ -6,6 +6,7 @@ queue, API, task proofs and learning lifecycle; no inference client or server.
 """
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -113,6 +114,8 @@ def proposal(value, config, *, operator=False):
     fields = {'key', 'scope', 'kind', 'objective', 'references', 'dependencies'}
     if operator and isinstance(value, dict) and value.get('followups') == 'none':
         fields.add('followups')
+        if 'repair_evidence' in value:
+            fields.add('repair_evidence')
     require(isinstance(value, dict) and set(value) == fields,
             'Proposal schema mismatch')
     require(isinstance(value['key'], str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{2,95}', value['key']), 'Invalid work key')
@@ -120,7 +123,11 @@ def proposal(value, config, *, operator=False):
     require(value['kind'] not in config.get('native_profiles', {}) or value['scope'] in config.get('native_scopes', []),
             'Native scope requires explicit profile authorization')
     require(isinstance(value['objective'], str) and 40 <= len(value['objective']) <= 12000, 'Bounded concrete objective required')
-    require(isinstance(value['references'], list) and 1 <= len(value['references']) <= 60, 'Pinned references required')
+    evidence = value.get('repair_evidence', {})
+    require(isinstance(evidence, dict) and len(evidence) <= 20 and all(
+        isinstance(h,str) and re.fullmatch('[a-f0-9]{64}',h) for h in evidence.values()),
+        'Expected bounded repair evidence digests')
+    require(isinstance(value['references'], list) and 1 <= len(value['references']) <= 60 + len(evidence), 'Pinned references required')
     for path in value['references']:
         require(isinstance(path, str) and len(path) <= 300 and not PurePosixPath(path).is_absolute()
                 and '..' not in PurePosixPath(path).parts, 'Unsafe reference')
@@ -129,7 +136,7 @@ def proposal(value, config, *, operator=False):
         require(isinstance(dep, dict) and set(dep) == {'task', 'when'}
                 and isinstance(dep['task'], str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', dep['task'])
                 and dep['when'] in ('verified', 'integrated', 'approved'), 'Invalid prerequisite')
-    if len(value['references']) > 20 or len(value['objective']) > 6000:
+    if 'repair_evidence' in value or len(value['references']) > 20 or len(value['objective']) > 6000:
         # Keep the ordinary reference budget. A coordinator can also supply
         # cited evidence from up to two already verified predecessors.
         parents = [e['task'] for e in value['dependencies'] if e['when']=='verified']
@@ -140,9 +147,12 @@ def proposal(value, config, *, operator=False):
                 'Extra inputs require a bounded coordinator repair')
         require(len(value['objective']) <= 6000 or len(parents)==2,
                 'Extra objective space requires two verified predecessors')
+        require(set(evidence) <= set(value['references']) and not any(
+            path.startswith('integration/'+t+'/') for path in evidence for t in parents),
+            'Repair evidence must be distinct from predecessor files')
         counts = [sum(p.startswith('integration/'+t+'/') for p in value['references']) for t in parents]
         require(len(set(parents))==len(parents) and max(counts)<=20
-                and len(value['references'])-sum(counts)<=20, 'Narrow repair inputs')
+                and len(value['references'])-sum(counts)-len(evidence)<=20, 'Narrow repair inputs')
     return value
 
 
@@ -276,19 +286,44 @@ class Autonomy:
         if self.c.get('managed_worktrees'):
             commits.append(git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip())
         origins = {}
-        if len(value['references']) > 20 or len(value['objective']) > 6000:
+        if 'repair_evidence' in value or len(value['references']) > 20 or len(value['objective']) > 6000:
+            parent_tips = {}
             for dep in value['dependencies']:
                 parent_id = dep['task']
                 parent = self.d.db.execute("""SELECT t.verification,u.detail FROM task t JOIN unit u
                     ON t.id=u.task_id WHERE t.id=? AND t.state='verified' AND u.stage='ready'""",
                     (parent_id,)).fetchone()
                 require(parent, 'Missing verified repair parent')
+                parent_tips[parent_id] = json.loads(parent['detail'])['final_commit']
                 proof = json.loads(parent['verification'])
                 require(proof['kind']=='git_scope', 'Missing repair parent Git proof')
                 for path in value['references']:
                     if path.startswith('integration/'+parent_id+'/'):
                         require(path in proof['paths'], 'Repair input outside predecessor proof')
-                        origins[path] = json.loads(parent['detail'])['final_commit']
+                        origins[path] = parent_tips[parent_id]
+            # Bind supplementary inputs to the original verified checkout,
+            # even if an older policy base contains a different file.
+            evidence = value.get('repair_evidence', {})
+            if evidence:
+                original = value['dependencies'][-1]['task']
+                prior = self.d.db.execute('SELECT payload FROM autonomy_item WHERE policy=? AND task_id=?',
+                                          (self.c['id'],original)).fetchone()
+                require(prior and not set(evidence).intersection(json.loads(prior[0])['references']),
+                        'Supplementary evidence cannot replace original references')
+                tip = parent_tips[original]
+                target = commits[-1] if self.c.get('managed_worktrees') else self.c['base']
+                repo = self.c['repository']
+                for path, expected in evidence.items():
+                    require(re.fullmatch(r'[A-Za-z0-9_./-]+',path), 'Invalid evidence path')
+                    record = git(repo,'--no-replace-objects','ls-tree',tip,'--',path)
+                    require(record.startswith((b'100644 blob ',b'100755 blob ')) and
+                            record==git(repo,'--no-replace-objects','ls-tree',target,'--',path),
+                            'Missing or changed supplementary evidence')
+                    oid = record.split()[2].decode()
+                    require(int(git(repo,'--no-replace-objects','cat-file','-s',oid)) <= 8*1024*1024 and
+                            hashlib.sha256(git(repo,'--no-replace-objects','cat-file','blob',oid)).hexdigest()==expected,
+                            'Supplementary evidence digest or size mismatch')
+                    origins[path] = tip
         for path in value['references']:
             if path in origins:
                 continue

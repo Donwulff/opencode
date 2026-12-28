@@ -15,6 +15,9 @@ such as "nothing needed from you" must be plain progress text, never a question.
 Make routine choices within scope. If missing input, authority or conflicting evidence
 genuinely blocks safe completion, preserve work and report the precise blocker; do not
 guess, broaden authorization or treat silence as approval.
+Use temporary memory filesystems only for small disposable scratch. Keep larger scratch
+on private disk within the assigned workspace. Clean up only your own scratch before delivery.
+Keep required evidence in the delivery or its approved persistent store.
 Create exactly one normal commit; do not amend, merge, reset, rebase, install, deploy or delegate.
 Preserve all other paths. If the task is already committed, report it rather than repeat it.
 Include the exact commit trailer: OpenCode-Task: $task_id
