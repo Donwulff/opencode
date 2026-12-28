@@ -808,16 +808,66 @@ class Autonomy:
             append({**intent,'stage':'retired','retired_at':now()})
             return intent
 
+    def reassign_unsent(self, key):
+        """Quarantine one unresolved creation. Only the original, never queued task can move."""
+        if not self.c.get('managed_worktrees') or self.c.get('reuse_only'):
+            return False
+        with (Path(self.c['root'])/'writer.lock').open('a+') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            db = self.d.db
+            row = db.execute("""SELECT * FROM autonomy_item WHERE policy=? AND key=?
+                AND state='held' AND source='operator-policy'""", (self.c['id'],key)).fetchone()
+            if not row:
+                return False
+            detail = json.loads(row['detail'])
+            suffix = digest([self.c['id'],key])[:24]
+            task, sid = 'auto-'+suffix, 'ses_auto'+suffix
+            root = str(Path(self.c['root'])/task)
+            if (row['task_id'] != task or detail.get('session_id') != sid
+                    or detail.get('new_worktree') != root or 'quarantined_creation' in detail
+                    or 'enqueue_registry' in detail or 'registry' in detail
+                    or detail.get('error') != 'API POST connection failed; outcome may be unknown'
+                    or json.loads(row['payload'])['kind'] not in ('offline','fixture')):
+                return False
+            try:
+                self.d.client_factory(self.c['connection']).json('GET', '/api/session/'+sid)
+                return False
+            except DispatchError as error:
+                if str(error) != 'API GET failed: HTTP 404':
+                    return False
+            local = identity(root)
+            if (local['worktree'] != root or local['branch'] != 'refs/heads/'+task or local['status']
+                    or not self.activity(root) or self.admission_gate(datetime.now(timezone.utc))):
+                return False
+            with self.d.atomic():
+                if (db.execute("""SELECT 1 FROM registry WHERE name=? OR json_extract(snapshot,'$.session_id')=?
+                                  OR json_extract(snapshot,'$.worktree')=?""", (task,sid,root)).fetchone()
+                        or db.execute('SELECT 1 FROM queued WHERE task_id=?',(task,)).fetchone()
+                        or db.execute('SELECT 1 FROM task WHERE id=? OR worktree=?',(task,root)).fetchone()
+                        or row != db.execute('SELECT * FROM autonomy_item WHERE policy=? AND key=?',
+                                             (self.c['id'],key)).fetchone()):
+                    return False
+                self.d.check_lease(local)
+                self.save(key, 'pending', {'quarantined_creation':dict(detail,updated=row['updated'],
+                          head=local['head'],observed_404=now()),'error':None,'new_worktree':None,
+                          'session_id':None,'compact_offline':False})
+            return True
+
     def new_worker(self, key, task, item=None):
         require(not self.c.get('reuse_only'), 'Reuse-only policy forbids creating worktrees')
-        used = self.d.db.execute("SELECT count(*) FROM autonomy_item WHERE policy=? AND json_extract(detail,'$.new_worktree') IS NOT NULL",
+        used = self.d.db.execute("""SELECT count(json_extract(detail,'$.new_worktree')) +
+                                count(json_extract(detail,'$.quarantined_creation')) FROM autonomy_item WHERE policy=?""",
                                  (self.c['id'],)).fetchone()[0]
         limit = self.c['max_worktrees']
         require(limit is None or used < limit, 'Unreviewed-worktree capacity reached; integration required')
         require(self.checkout_fits(), 'Insufficient filesystem space or inodes for a checkout')
-        root = Path(self.c['root']) / task
+        row = self.d.db.execute('SELECT detail FROM autonomy_item WHERE policy=? AND key=?',
+                                (self.c['id'],key)).fetchone()
+        spare = bool(row and json.loads(row[0]).get('quarantined_creation'))
+        branch = task + ('-spare' if spare else '')
+        root = Path(self.c['root']) / branch
         require(not root.exists(), 'Unexpected existing worker; inspect before recovery')
-        sid = 'ses_auto' + digest([self.c['id'], key])[:24]
+        sid = 'ses_auto' + digest([self.c['id'], key] + (['spare'] if spare else []))[:24]
         detail = {'new_worktree': str(root), 'session_id': sid}
         self.save(key, 'preparing', detail, task)  # Durable intent before filesystem/API effects.
         base = self.c['base']
@@ -825,7 +875,7 @@ class Autonomy:
             base = git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip()
         patterns = self.compact_patterns(base, item, task)
         args = ['--no-checkout'] if patterns else []
-        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', *args, '-b', task, str(root), base],
+        subprocess.run(['git', '-C', self.c['repository'], 'worktree', 'add', *args, '-b', branch, str(root), base],
                        check=True, capture_output=True)
         if patterns:
             subprocess.run(['git', '-C', root, 'sparse-checkout', 'set', '--cone', '--stdin'],

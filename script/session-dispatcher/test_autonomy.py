@@ -881,6 +881,44 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(len(self.api.creates),1)
         self.assertEqual(self.dispatcher.db.execute("SELECT state FROM autonomy_item WHERE key='fix-test-one'").fetchone()[0],'held')
 
+    def test_unsent_creation_quarantine_does_not_repeat_or_rekey_work(self):
+        self.managed_options()
+        key = self.item()['key']
+        self.auto.add(self.item(), 'operator-policy')
+        db = self.dispatcher.db
+        with patch.object(self.auto, 'worker', return_value=None):
+            client = test_shadow.Client(self.api)
+            original = client.json
+            def lost(method, path, *args):
+                if method == 'POST' and path == '/api/session':
+                    raise DispatchError('API POST connection failed; outcome may be unknown')
+                return original(method,path,*args)
+            with patch.object(self.dispatcher,'client_factory',return_value=client), patch.object(client,'json') as api:
+                api.side_effect = lost
+                self.auto.tick()
+                row = db.execute("SELECT * FROM autonomy_item WHERE key=?", (key,)).fetchone()
+                self.assertEqual(row['state'],'held')
+                detail = json.loads(row['detail'])
+                api.side_effect = None
+                self.assertFalse(self.auto.reassign_unsent(key))  # Session exists.
+                api.side_effect = DispatchError('API GET failed: HTTP 503')
+                self.assertFalse(self.auto.reassign_unsent(key))
+                api.side_effect = DispatchError('API GET failed: HTTP 404')
+                db.execute("INSERT INTO registry SELECT ?,snapshot FROM registry WHERE name='worker'",(row['task_id'],))
+                self.assertFalse(self.auto.reassign_unsent(key))
+                db.execute("DELETE FROM registry WHERE name=?",(row['task_id'],))
+                self.assertTrue(self.auto.reassign_unsent(key))
+                self.assertFalse(self.auto.reassign_unsent(key))
+            self.auto.tick()
+        updated = db.execute("SELECT * FROM autonomy_item WHERE key=?", (key,)).fetchone()
+        self.assertEqual((updated['task_id'], updated['state']), (row['task_id'],'queued'))
+        self.assertEqual(json.loads(updated['detail'])['quarantined_creation']['session_id'],detail['session_id'])
+        self.assertEqual(len(self.api.creates),1)
+        self.assertNotEqual(self.api.creates[0]['id'],detail['session_id'])
+        self.assertNotEqual(self.api.creates[0]['location']['directory'],detail['new_worktree'])
+        self.assertTrue(Path(detail['new_worktree']).is_dir())
+        self.assertEqual(db.execute('SELECT task_id FROM queued').fetchall()[0][0], row['task_id'])
+
     def test_busy_queue_write_resumes_the_already_prepared_worker(self):
         from batch import QueueBusy
         self.c['workers']=[]

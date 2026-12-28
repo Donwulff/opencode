@@ -25,6 +25,10 @@ model APIs. Follow the unattended wrapper. Collect actual results from
 owned background commands before finishing.
 
 Resolve the assigned question
+- A replacement must stand on its own. If the disputed delivery supplies
+  a runnable regression test or patch, include the corrected artifact under
+  its original filename even when only the interpretation changed. Explain
+  which observations carry over and which checks you performed yourself.
 - Carry a permitted correction through its focused check in this assignment.
   Reuse existing checks. Add a new one when it tests a distinct claim or
   prevents recurrence. State the decision, changed behavior and residual

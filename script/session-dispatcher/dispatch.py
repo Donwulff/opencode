@@ -79,7 +79,9 @@ class Client:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.url + path, data=data, headers=headers, method=method)
         try:
-            return self.opener.open(request, timeout=self.timeout)
+            # Session creation can initialize a large checkout before sending headers.
+            timeout = max(self.timeout, 60) if (method, path) == ("POST", "/api/session") else self.timeout
+            return self.opener.open(request, timeout=timeout)
         except urllib.error.HTTPError as error:
             error.close()
             raise DispatchError(f"API {method} failed: HTTP {error.code}") from None
