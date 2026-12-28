@@ -86,7 +86,7 @@ class IntegrationTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch('review.shutil.which', return_value='/fixture/codex'):
             return review.run(self.dispatcher, key, planned, runner=runner, escalate=escalate)
 
-    def evidence(self, *, replacement=False):
+    def evidence(self, *, replacement=False, second=False):
         task = 'record-1'
         directory = 'integration/'+task
         record = self.repo/directory
@@ -94,6 +94,8 @@ class IntegrationTests(unittest.TestCase):
         members = {'README.md':b'Frozen ordinary evidence.\n'}
         if replacement:
             members['resolution.json'] = b'{}'
+        if second:
+            members['original-resolution.json'] = b'{}'
         self.dispatcher.submit(task,'worker','Retain this evidence record.',
                                [directory+'/'+name for name in (*members,'artifact-sha256.json')],learning=self.policy)
         record.mkdir(parents=True)
@@ -164,6 +166,42 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(advance()['stage'], 'merged')
         self.assertEqual(local.read_bytes(), b'local bytes')
         self.assertEqual(self.target_git('status','--porcelain'), '?? unrelated')
+
+    def test_two_disputes_require_both_dispositions_and_verified_edges(self):
+        task, directory, source, branch, case, _ = self.evidence(replacement=True, second=True)
+        register = self.target/'integration/closed-without-adoption.tsv'
+        register.parent.mkdir(exist_ok=True)
+        register.write_bytes(b'')
+        self.target_git('add', str(register))
+        self.target_git('commit','-m','Initialize project register')
+        head = self.target_git('rev-parse','HEAD')
+        db = self.dispatcher.db
+        db.execute('CREATE TABLE IF NOT EXISTS queue_dependency(task_id,prerequisite_id,requirement)')
+        db.execute('CREATE TABLE IF NOT EXISTS queued(task_id,state)')
+        db.execute("CREATE TABLE autonomy_item(task_id,key)")
+        db.executemany("INSERT INTO autonomy_item VALUES (?,?)",
+                       [(task,'local-repair-middle'),('middle','local-repair-older')])
+        pins, units = [], {}
+        for name in ('middle','older'):
+            tip = self.git('commit-tree',self.git('rev-parse','HEAD^{tree}'),'-p',self.target_base,'-m',name)
+            pins.append((name,tip,tip))
+            units[name] = dict(stage='ready',detail=dict(task_commit=tip,final_commit=tip))
+            db.execute("INSERT INTO queue_dependency VALUES (?,?,'verified')",(task,name))
+        def archive(rows):
+            return self.gate.archive(task,self.target,branch,case,expected_target=head,closure=rows)
+        get_unit, get_task = self.gate.life.unit, self.dispatcher.task
+        with patch.object(self.gate.life,'unit',side_effect=lambda t: units[t] if t in units else get_unit(t)), \
+             patch.object(self.dispatcher,'task',side_effect=lambda t: dict(state='verified') if t in units else get_task(t)):
+            for bad in (pins[0],pins[::-1],pins,pins[:1]*2):
+                with self.assertRaises(DispatchError):
+                    archive(bad)
+            db.execute("INSERT INTO queue_dependency VALUES ('middle','older','verified')")
+            with self.assertRaises(DispatchError):
+                archive([pins[0],('older',pins[0][1],pins[0][2])])
+            self.assertEqual(self.target_git('rev-parse','HEAD'),head)
+            self.assertEqual(archive(pins)['stage'],'merged')
+        self.assertEqual(register.read_text(),''.join('\t'.join(row)+'\n' for row in pins))
+        self.assertEqual(self.target_git('show','-s','--format=%P','HEAD').split(),[head,source])
 
     def test_replacement_and_exact_closure_move_together(self):
         task, directory, source, branch, case, _ = self.evidence(replacement=True)

@@ -96,7 +96,7 @@ def archive_record(repo, task_id, base, task_tip, final_tip, planning):
     return directory, files
 
 
-def archive_tree(target, head, directory, source, *, closure=None):
+def archive_tree(target, head, directory, source, *, closures=()):
     """Build the tree before reserving a merge. No ref or real index is changed."""
     with tempfile.TemporaryDirectory(prefix='dispatcher-archive-', dir=target['git_dir']) as scratch:
         def index(*args):
@@ -110,7 +110,7 @@ def archive_tree(target, head, directory, source, *, closure=None):
             return result.stdout.decode().strip()
         index('read-tree',head)
         index('read-tree','--prefix='+directory+'/',source+':'+directory)
-        if closure is not None:
+        if closures:
             # Append only coordinator-verified pins to an existing regular register.
             path = 'integration/closed-without-adoption.tsv'
             repo = target['worktree']
@@ -118,7 +118,7 @@ def archive_tree(target, head, directory, source, *, closure=None):
                     'Missing regular project closure register')
             prior = git(repo, 'cat-file', 'blob', head+':'+path)
             require(not prior or prior.endswith(b'\n'), 'Invalid project closure register ending')
-            data = prior + ('\t'.join(closure)+'\n').encode()
+            data = prior + ''.join('\t'.join(row)+'\n' for row in closures).encode()
             oid = subprocess.run(['git','-C',repo,'hash-object','-w','--stdin'],input=data,
                                  capture_output=True,check=True).stdout.decode().strip()
             index('update-index','--cacheinfo','100644',oid,path)
@@ -432,13 +432,28 @@ class Integration:
             directory, files = archive_record(target_root,task_id,proof['base'],proof['commit'],tip,planning)
             require(not os.path.lexists(Path(target_root)/directory)
                     and not git(target_root,'ls-tree',target['head'],'--',directory), 'Evidence path already exists')
+            closures = () if closure is None else (closure,) if len(closure) == 3 else closure
+            require((closure is None or 1 <= len(closures) <= 2) and all(isinstance(row, (tuple,list)) and len(row)==3
+                    and all(isinstance(v,str) for v in row) for row in closures)
+                    and len({row[0] for row in closures}) == len(closures), 'Invalid replacement chain')
             if self.d.db.execute("SELECT 1 FROM sqlite_master WHERE name='autonomy_item'").fetchone():
-                repair = self.d.db.execute("""SELECT key FROM autonomy_item WHERE task_id=?
-                    AND key GLOB 'local-repair-*'""", (task_id,)).fetchone()
-                require(not repair or closure and repair[0] == 'local-repair-' + closure[0],
-                        'Local repair requires an exact coordinator disposition')
-            if closure is not None:
-                parent, original, final = closure
+                # Walk newest to oldest. A direct archive or a partial disposition
+                # must never settle only half of a disputed correction.
+                chain = [task_id, *(row[0] for row in closures)]
+                for index, member in enumerate(chain):
+                    repair = self.d.db.execute("""SELECT key FROM autonomy_item WHERE task_id=?
+                        AND key GLOB 'local-repair-*'""", (member,)).fetchone()
+                    if repair or len(closures)==2 and index < 2:
+                        require(repair and index < len(closures) and repair[0]=='local-repair-'+chain[index+1],
+                                'Local repair requires an exact coordinator disposition')
+            elif len(closures)==2:
+                raise DispatchError('Missing repair chain')
+            if len(closures)==2:
+                require('original-resolution.json' in files, 'Missing original disposition')
+                require(self.d.db.execute("""SELECT 1 FROM queue_dependency WHERE task_id=?
+                        AND prerequisite_id=? AND requirement='verified'""",
+                        (closures[0][0],closures[1][0])).fetchone(), 'Changed predecessor chain')
+            for parent, original, final in closures:
                 require(expected_target and not planning and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', parent)
                         and parent != task_id and parent not in closed and 'resolution.json' in files
                         and all(re.fullmatch(r'[a-f0-9]{40}|[a-f0-9]{64}', h) for h in (original,final)),
@@ -455,7 +470,7 @@ class Integration:
                         and not self.d.db.execute("""SELECT 1 FROM queue_dependency d JOIN queued q
                         ON d.task_id=q.task_id WHERE d.prerequisite_id=? AND q.state='pending'""",
                         (parent,)).fetchone(), 'Replacement parent or consumer changed')
-            tree = archive_tree(target,target['head'],directory,proof['commit'],closure=closure)
+            tree = archive_tree(target,target['head'],directory,proof['commit'],closures=closures)
             snapshot = {'source':tip,'target':target['head'],'directory':directory,
                         'files':files,'review':review_pin,'purpose':'evidence_archive'}
             if closure is not None:
