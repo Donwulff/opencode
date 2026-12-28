@@ -114,6 +114,12 @@ class ShadowTests(unittest.TestCase):
         root = Path(self.capture()['directory'])
         body = json.loads((root/'input.json').read_text())
         self.assertEqual(body['file_origins']['dependency.json'],origin)
+        self.assertEqual(body['reference_blobs_identical_at_task_base'], [])
+        from shadow import same_reference
+        base = body['receipt']['base']
+        self.assertTrue(same_reference(self.repo, base, origin, 'README.md'))
+        self.assertFalse(same_reference(self.repo, base, body['receipt']['final_commit'], 'README.md'))
+        self.assertFalse(same_reference(self.repo, base, origin, 'missing'))
         self.assertEqual((root/'evidence/dependency.json').read_text(),'{"version": 1}\n')
 
     def test_oversize_preparation_is_recovered_once_without_replaying_session_creation(self):

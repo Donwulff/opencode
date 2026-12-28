@@ -56,6 +56,16 @@ def evidence_blob(repo, commit, path):
     return None, kind.stdout == b'tree\n'
 
 
+def same_reference(repo, base, origin, path):
+    # Compare object IDs without reading an unbounded earlier version.
+    def oid(commit):
+        result = subprocess.run(['git', '--no-replace-objects', '-C', repo, 'rev-parse',
+                                 '--verify', '--quiet', commit+':'+path], capture_output=True)
+        return result.stdout.strip() if result.returncode == 0 else None
+    original = oid(origin)
+    return bool(original and original == oid(base))
+
+
 class ShadowBusy(QueueBusy):
     """Shadow lock unavailable; its protected operation has not started."""
     pass
@@ -213,6 +223,10 @@ class Shadow:
                 'declared_dependencies':assignment.get('dependencies',[]),
                 'missing_reference_paths':sorted(set(missing)), 'scope':'Integrating this unit as a record is distinct from release approval.',
                 'limits':'Bounded frozen reference closure; state missing context. Reference judgment is excluded.'}
+        body['reference_blobs_identical_at_task_base'] = sorted(
+            path for path, origin in references.items()
+            if origins.get(path) == origin and path not in paths
+            and same_reference(repo, receipt['base'], origin, path))
         body['link_scope'] = 'direct inputs only' if previous else 'one hop from submitted files only'
         if previous:
             body['prior_preparation'] = previous
