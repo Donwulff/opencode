@@ -119,7 +119,7 @@ def proposal(value, config, *, operator=False):
     require(value['scope'] in config['scopes'] and value['kind'] in ('offline', 'fixture', *config.get('native_profiles', {})), 'Unapproved scope/recipe')
     require(value['kind'] not in config.get('native_profiles', {}) or value['scope'] in config.get('native_scopes', []),
             'Native scope requires explicit profile authorization')
-    require(isinstance(value['objective'], str) and 40 <= len(value['objective']) <= 6000, 'Bounded concrete objective required')
+    require(isinstance(value['objective'], str) and 40 <= len(value['objective']) <= 12000, 'Bounded concrete objective required')
     require(isinstance(value['references'], list) and 1 <= len(value['references']) <= 60, 'Pinned references required')
     for path in value['references']:
         require(isinstance(path, str) and len(path) <= 300 and not PurePosixPath(path).is_absolute()
@@ -129,7 +129,7 @@ def proposal(value, config, *, operator=False):
         require(isinstance(dep, dict) and set(dep) == {'task', 'when'}
                 and isinstance(dep['task'], str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', dep['task'])
                 and dep['when'] in ('verified', 'integrated', 'approved'), 'Invalid prerequisite')
-    if len(value['references']) > 20:
+    if len(value['references']) > 20 or len(value['objective']) > 6000:
         # Keep the ordinary reference budget. A coordinator can also supply
         # cited evidence from up to two already verified predecessors.
         parents = [e['task'] for e in value['dependencies'] if e['when']=='verified']
@@ -138,6 +138,8 @@ def proposal(value, config, *, operator=False):
                 and value['key']=='local-repair-'+parents[0]
                 and len(set(value['references']))==len(value['references']),
                 'Extra inputs require a bounded coordinator repair')
+        require(len(value['objective']) <= 6000 or len(parents)==2,
+                'Extra objective space requires two verified predecessors')
         counts = [sum(p.startswith('integration/'+t+'/') for p in value['references']) for t in parents]
         require(len(set(parents))==len(parents) and max(counts)<=20
                 and len(value['references'])-sum(counts)<=20, 'Narrow repair inputs')
@@ -274,7 +276,7 @@ class Autonomy:
         if self.c.get('managed_worktrees'):
             commits.append(git(self.c['repository'],'rev-parse',self.c['reuse_ref']+'^{commit}').decode().strip())
         origins = {}
-        if len(value['references']) > 20:
+        if len(value['references']) > 20 or len(value['objective']) > 6000:
             for dep in value['dependencies']:
                 parent_id = dep['task']
                 parent = self.d.db.execute("""SELECT t.verification,u.detail FROM task t JOIN unit u
@@ -961,10 +963,22 @@ class Autonomy:
                        'checkout patterns. Keep routine captures in private scratch through review. '
                        'Follow project retention rules for durable evidence and preserve failures.')
         if source == 'planner' and self.planning_input:
+            # consume() already decided follow-up intake. Keep exact-tip
+            # rejections and unconfirmed receipts, not an inventory to re-audit.
+            previous = len(completed)
+            completed = [record for record in completed if not self.d.db.execute("""
+                SELECT 1 FROM autonomy_seen WHERE policy=? AND task_id=? AND commit_id=?
+                AND json_extract(detail,'$.commit')=commit_id
+                AND json_extract(detail,'$.rejected')='[]'""",
+                (self.c['id'],record['task'],record['commit'])).fetchone()]
+            context['processed_followup_count'] = previous-len(completed)
+            feedback = [row for row in feedback if row.get('rejected') != []]
             output += (' Use the pinned planning input as the active roadmap. Additional references pin '
                        'directly linked data. Check those inputs for unmet ordinary needs. A new task may '
                        'implement a reusable fixture for a new check under existing permissions. Do not '
-                       'repeat satisfied work or treat a file change alone as a reason to run. Read the older plan '
+                       'repeat satisfied work or treat a file change alone as a reason to run. The dispatcher '
+                       'already processes follow-ups. Consult history only to resolve a specific open '
+                       'question. Never inventory prior envelopes. Read the older plan '
                        'and handover only for relevant historical context.')
         prefix = (template.replace('$OUTPUT_BOUNDARY',output).replace('$EXECUTION_BOUNDARY',boundary)
                   .replace('TASK_ID',task) + '\nOperator-policy-bound task data:\n')

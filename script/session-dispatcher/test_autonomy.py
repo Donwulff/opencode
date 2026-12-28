@@ -844,6 +844,26 @@ class AutonomyTests(unittest.TestCase):
             self.assertIn('unrelated',[r['task_id'] for r in data['known_work']])
             self.assertTrue(data['proposal_feedback'])
 
+    def test_managed_planner_skips_only_processed_followups_at_the_verified_tip(self):
+        self.managed_options()
+        db = self.dispatcher.db
+        receipts = []
+        for name in ('accepted','empty','rejected','changed','unseen'):
+            db.execute("INSERT INTO autonomy_item VALUES ('fixture',?,'{}','completed',?,'operator-policy','{}',?)",
+                       (name,name,self.until))
+            receipts.append(dict(task_id=name, final_commit='new' if name=='changed' else 'tip'))
+            if name != 'unseen':
+                detail = dict(commit='tip',accepted=['next'] if name=='accepted' else [],
+                              rejected=['reason'] if name=='rejected' else [])
+                db.execute("INSERT INTO autonomy_seen VALUES ('fixture',?,'tip',?)",(name,json.dumps(detail)))
+        with patch('autonomy.report',return_value=dict(tasks=[],ready_receipts=receipts)):
+            prompt = self.auto.prompt(self.item(), 'plan', 'planner')
+        data = json.loads(prompt.split('Operator-policy-bound task data:\n',1)[1])
+        self.assertEqual(data['processed_followup_count'],2)
+        self.assertEqual({r['task'] for r in data['completed_deliveries']},{'rejected','changed','unseen'})
+        self.assertEqual([r['task'] for r in data['proposal_feedback']],['rejected'])
+        self.assertEqual(len(data['known_work']),5)
+
     def test_planner_uses_an_authorized_offline_scope_with_seed_only_scopes_first(self):
         self.c.update(scopes={'defensive-known-corrections':'Operator-seeded corrections',
                               'native-ordinary':'Pinned native tasks', 'tests':'Offline release fixtures'},
@@ -981,6 +1001,24 @@ class AutonomyTests(unittest.TestCase):
         self.api.append('ses_fixture','session.inbox.enqueued',inboxID='foreign',item={'type':'user'})
         pool=report(self.ledger,live=True,client_factory=self.dispatcher.client_factory)['pools'][0]
         self.assertEqual(pool['occupied'],1)
+
+    def test_managed_archive_status_does_not_request_blanket_human_review(self):
+        import contextlib, io
+        from runner import request_stop
+        root = self.root/'archive-run'
+        path = self.aroot/'policy.json'
+        self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture', until=None,
+                      archive_scopes=['tests'], shadow_policy=str(self.aroot/'shadow.json'))
+        path.write_text(json.dumps(self.c))
+        path.chmod(0o600)
+        def tick(*,compact):
+            request_stop(self.ledger, root)
+            return {'phase':'paused','integration':'human_review_required'}
+        log = io.StringIO()
+        with patch('autonomy.Autonomy.tick',return_value={'state':'outside_window'}), \
+                patch('batch.Batch.tick',side_effect=tick), contextlib.redirect_stdout(log):
+            self.assertEqual(run(self.ledger,run_dir=root,continuous=True,interval=1,autonomy=str(path)),0)
+        self.assertEqual(json.loads(log.getvalue())['integration'],'scoped_review_and_archive')
 
     def test_continuous_observer_keeps_watching_a_closed_admission_window(self):
         from runner import request_stop
@@ -1162,6 +1200,19 @@ class AutonomyTests(unittest.TestCase):
         self.finish(second,[child]);self.auto.tick()
         row=self.dispatcher.db.execute("SELECT detail FROM autonomy_item WHERE key='consume-reviewed-export'").fetchone()
         self.assertEqual(json.loads(row[0])['reference_origins'],{child['references'][0]:tip})
+
+    def test_extended_objective_requires_both_verified_repair_inputs(self):
+        edges = [dict(task=t,when='verified') for t in ('newer','older')]
+        value = dict(self.item('local-repair-newer',edges),followups='none',objective='X'*6800)
+        self.assertEqual(proposal(value,self.c,operator=True), value)
+        for override in [dict(key='other'),dict(dependencies=edges[:1]),dict(objective='X'*12001),
+                         dict(dependencies=edges[:1]*2),dict(dependencies=[edges[0],dict(edges[1],when='approved')])]:
+            with self.assertRaises(DispatchError):
+                proposal({**value,**override},self.c,operator=True)
+        with self.assertRaises(DispatchError):
+            proposal({k:v for k,v in value.items() if k!='followups'},self.c)
+        with self.assertRaisesRegex(DispatchError,'Missing verified repair parent'):
+            self.auto.add(value,'operator-policy')
 
     def test_extra_repair_references_must_be_verified_parent_members(self):
         for i in range(20):

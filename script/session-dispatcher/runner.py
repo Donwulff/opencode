@@ -278,6 +278,10 @@ def run(database, *, run_dir=None, seconds=None, interval=None, until=None, auto
                     logged = {**result, 'queue_counts':dict(Counter(t['state'] for t in tasks)),
                               'tasks':[t for t in tasks if t['state'] in ('active','pending','continuing')],
                               'autonomy':state['autonomy']}
+                    if automatic.c.get('archive_scopes'):
+                        # The generic batch alone cannot integrate. This observer
+                        # also runs the scoped independent review/archive path.
+                        logged['integration'] = 'scoped_review_and_archive'
                 else:
                     logged = result
                 print(encoded(logged), flush=True)
