@@ -223,6 +223,15 @@ class Shadow:
                 'declared_dependencies':assignment.get('dependencies',[]),
                 'missing_reference_paths':sorted(set(missing)), 'scope':'Integrating this unit as a record is distinct from release approval.',
                 'limits':'Bounded frozen reference closure; state missing context. Reference judgment is excluded.'}
+        # Intake context precedes submission. Record the later status of this
+        # exact unit separately without exposing session or connection data.
+        status = self.d.db.execute("""SELECT q.state AS queue_state, t.state AS task_state, u.stage,
+                (q.issue IS NOT NULL OR t.issue IS NOT NULL OR t.hazard IS NOT NULL) AS has_issue
+                FROM queued q JOIN task t ON q.task_id=t.id JOIN unit u ON u.task_id=t.id
+                WHERE t.id=? AND json_extract(u.detail,'$.final_commit')=?""",
+                (task_id, receipt['final_commit'])).fetchone()
+        if status:
+            body['submission_at_capture'] = dict(status)
         body['reference_blobs_identical_at_task_base'] = sorted(
             path for path, origin in references.items()
             if origins.get(path) == origin and path not in paths

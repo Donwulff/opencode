@@ -69,6 +69,8 @@ class ShadowTests(unittest.TestCase):
         self.assertNotIn('parentID',self.api.creates[0]);self.assertNotIn('reference',body)
         self.assertEqual(body['file_origins']['README.md'],body['receipt']['final_commit'])
         self.assertEqual(body['original_assignment'],'Change pending to verified.')
+        self.assertEqual(body['submission_at_capture'], dict(
+            task_state='verified', queue_state='ready', stage='ready', has_issue=0))
         self.assertEqual(self.api.forks,0)
         self.assertEqual(Shadow(self.dispatcher,self.config).capture('doc-1'),case)
         self.assertEqual(len(self.api.creates),1)

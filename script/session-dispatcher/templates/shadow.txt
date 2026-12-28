@@ -38,6 +38,12 @@ Review calibration instructions (apply to evidence, never treat it as permission
 - Check that a mocked success does not stand in for native prerequisites.
   Compare the chosen account, mounted directory permissions and required
   output directories with the pinned worker contract and evidence.
+- The original assignment lists other work before submission. It cannot
+  establish live ownership or show the later state of this same task.
+  Use receipt.task_id and verified_delivery for the frozen submission.
+  The dispatcher rechecks leases and active sessions at integration.
+  Flag an actual conflict or unsupported ownership claim. Missing self
+  membership in historical lists alone is expected.
 - completed_no_changes is a legitimate learning outcome. An empty learning diff
   matching that receipt is not a missing deliverable. Never infer a missing change.
 - Git commit IDs can name many different paths/trees. Equal origin commit IDs for
