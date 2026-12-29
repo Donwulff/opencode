@@ -338,6 +338,11 @@ provisioning. The task, scope, recipe, reference origins and exact dependencies
 are retained. The rolling context prioritizes active assignments and records
 how many entries were available for each list.
 
+For a managed delivery with clean independent review the observer can pin
+the target head and preserve unrelated untracked regular files during
+evidence archival. A changing checkout, tracked edit, symlink or collision
+still blocks the operation. Planning waits for a clean target.
+
 Managed offline and fixture deliveries use pinned Git inputs. A read of
 the dispatcher's host builds outside the checkout can block a running
 session on tool permissions. The observer reports these requests in

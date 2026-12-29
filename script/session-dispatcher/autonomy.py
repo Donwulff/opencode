@@ -1130,22 +1130,25 @@ class Autonomy:
         ready = [r for r in candidates if r['purpose']=='planning' or r['task_id'] in by_source]
         if not ready or not self.activity(repo):
             return
-        # A dirty shared target holds every automatic archive. Check once
-        # per tick before competing with intake for the ledger per receipt.
-        # Integration still verifies the actual target under its own lock.
-        dirty = bool(identity(repo)['status'])
+        # Keep planning churn off a shared checkout. For reviewed deliveries
+        # the pinned archive checks unrelated regular files under its own lock.
+        target = identity(repo)
+        dirty = bool(target['status'])
+        tracked = dirty and bool(git(repo,'status','--porcelain','--untracked-files=no'))
         integration = Integration(self.d)
         for r in ready:
             task = r['task_id']
             case = by_source.get(task)
             if case and (case.get('effective_assessment')!='routine' or case.get('disagreement')):
                 continue
-            if dirty:
+            pin = dirty and not tracked and r['purpose']=='delivery' and case and self.c.get('managed_worktrees')
+            if dirty and not pin:
                 self.archives.append({'task_id':task,'stage':'held','purpose':r['purpose'],
                                       'issue':'Archive target has local changes'})
                 continue
             try:
-                result = integration.archive(task,repo,self.c['reuse_ref'],case,planning=r['purpose']=='planning')
+                result = integration.archive(task,repo,self.c['reuse_ref'],case,planning=r['purpose']=='planning',
+                                             expected_target=target['head'] if pin else None)
                 self.archives.append({'task_id':task,'stage':result['stage']})
             except (DispatchError,OSError,ValueError,KeyError,TypeError) as error:
                 self.archives.append({'task_id':task,'stage':'held','issue':str(error)[:240]})

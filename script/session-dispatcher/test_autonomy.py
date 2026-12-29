@@ -303,6 +303,23 @@ class AutonomyTests(unittest.TestCase):
             self.auto.archive_ready(rows, [])
             self.assertEqual(archive.call_count,3)
 
+    def test_unrelated_untracked_target_allows_only_pinned_reviewed_delivery(self):
+        self.managed_options()
+        self.auto.archives = []
+        rows = [dict(task_id='plan',purpose='planning'),dict(task_id='result',purpose='delivery')]
+        case = dict(source_task='result',stage='complete',effective_assessment='routine')
+        (self.repo/'local').write_text('preserve')
+        with patch('integrate.Integration.archive', return_value={'stage':'merged'}) as archive:
+            self.auto.archive_ready(rows, [])
+            self.auto.archive_ready(rows, [dict(case,disagreement=True)])
+            archive.assert_not_called()
+            self.auto.archive_ready(rows, [case])
+            archive.assert_called_once_with('result',str(self.repo),'refs/heads/fixture',case,
+                                             planning=False,expected_target=self.git('rev-parse','HEAD'))
+            self.git('add','local')
+            self.auto.archive_ready(rows, [case])
+            archive.assert_called_once()
+
     def test_managed_archive_includes_reviewable_fixtures_and_explicit_prior_policies(self):
         self.c.update(managed_worktrees=str(self.root), reuse_ref='refs/heads/fixture',
                       archive_scopes=['tests'], archive_prior_policies=['prior'],
