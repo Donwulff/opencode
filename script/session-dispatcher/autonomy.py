@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import time
 
-from batch import Batch, QueueBusy, restarted_hold, settled_restart_tail, timestamp
+from batch import Batch, QueueBusy, empty_attempt, stopped_without_terminal, restarted_hold, settled_restart_tail, timestamp
 from dispatch import MAX_TASK_TEXT_BYTES, DispatchError, digest, encoded, git, identity, now, require
 from operations import report
 from runner import read_json
@@ -939,7 +939,7 @@ class Autonomy:
                       f'{directory}followups.json. Stage those two files by name and verify the staged '
                       'path list before committing. The dispatcher records their Git object identities.')
         else:
-            output = (f'Delivery output contract. Keep all outputs in {directory}. '
+            output = (f'Delivery output contract. Keep all outputs in {directory}. Write the summary in README.md. '
                       'artifact-sha256.json must be {"files":{"relative-name":"64 lowercase hex SHA-256"}} '
                       'covering every committed sibling except itself, including nested files. '
                       'Keep durable external pins in a separate receipt with path, bytes and SHA-256. '
@@ -1219,8 +1219,28 @@ class Autonomy:
             self.save(row['key'], 'pending', {'wait':wait})
         return not wait
 
+    def settle_empty_planners(self):
+        # A lost planner can otherwise reserve inference and veto all later plans.
+        # Keep the original key, checkout and session. Never replay the submission.
+        rows = self.d.db.execute("""SELECT a.key,t.* FROM autonomy_item a
+            JOIN queued q ON q.task_id=a.task_id JOIN task t ON t.id=a.task_id
+            WHERE a.policy=? AND a.source='planner' AND a.state='queued'
+            AND q.state='active' AND t.state='uncertain'""",(self.c['id'],)).fetchall()
+        for row in rows:
+            if not empty_attempt(row) or not stopped_without_terminal(self.d.db,row):
+                continue
+            try:
+                receipt = self.batch.defer_idle(row['id'],'Empty, settled planning submission',
+                                                empty_purpose='planning')
+            except QueueBusy:
+                raise
+            except DispatchError:
+                continue  # Possible activity or effects keep the reservation.
+            self.save(row['key'],'held',{'inference_deferral':receipt})
+
     def _tick(self):
         at = datetime.now(timezone.utc)
+        self.settle_empty_planners()
         snapshot = report(self.d.path, include_outcomes=False)
         self.consume(snapshot)
         for value in self.c.get('seeds', []):

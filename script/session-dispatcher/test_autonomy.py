@@ -733,6 +733,37 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(len(json.loads(row[0])['rejected']),1)
         self.assertIsNotNone(self.dispatcher.db.execute("SELECT 1 FROM autonomy_item WHERE key='good-followup'").fetchone())
 
+    def test_empty_idle_planner_releases_capacity_without_resubmission(self):
+        class LostBeforeAdmission(test_shadow.Client):
+            def json(self, method, path, payload=None):
+                if method=='POST' and path.endswith('/prompt'):
+                    raise DispatchError('No admission')
+                return super().json(method,path,payload)
+
+        self.configure(capacity=1)
+        self.auto.tick()
+        self.dispatcher.client_factory = lambda _: LostBeforeAdmission(self.api)
+        self.batch.tick(self.at)
+        self.batch.tick(self.at)
+        db = self.dispatcher.db
+        task, = db.execute("SELECT task_id FROM autonomy_item WHERE source='planner'").fetchone()
+        unit = self.life.unit(task)
+        with self.assertRaisesRegex(DispatchError, 'matching empty'):
+            self.batch.defer_idle(task, 'Wrong purpose', empty_purpose='shadow_review')
+        changed = self.repo/'unexpected.txt'
+        changed.write_text('possible effect')
+        self.auto.tick()
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+        changed.unlink()
+        self.auto.tick()
+        self.auto.tick()
+        self.assertEqual(self.life.unit(task),unit)
+        self.assertEqual([tuple(r) for r in db.execute('SELECT task_id,state FROM queued')],[(task,'deferred')])
+        self.assertEqual(db.execute("SELECT state FROM autonomy_item").fetchone()[0],'held')
+        self.assertIsNone(self.batch.availability('gpu',self.at))
+        self.api.sessions['ses_fixture']['inbox']['msg_late'] = {'id':'msg_late'}
+        self.assertEqual(self.batch.availability('gpu',self.at),'capacity')
+
     def test_no_work_planner_is_not_repeated_by_clock_ticks(self):
         self.auto.tick();self.batch.tick(self.at)
         task=self.dispatcher.db.execute("SELECT task_id FROM autonomy_item WHERE source='planner'").fetchone()[0]

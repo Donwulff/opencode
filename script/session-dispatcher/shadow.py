@@ -12,7 +12,7 @@ import re
 import subprocess
 import tarfile
 
-from batch import Batch, QueueBusy, empty_shadow_attempt, stopped_without_terminal, timestamp
+from batch import Batch, QueueBusy, empty_attempt, stopped_without_terminal, timestamp
 from datetime import datetime, timezone
 from dispatch import Dispatcher, DispatchError, digest, git, require
 from operations import report, review_ready
@@ -290,9 +290,9 @@ class Shadow:
             state = row[0]
             if state == 'active':
                 task = self.d.db.execute('SELECT * FROM task WHERE id=?',(task_id,)).fetchone()
-                if empty_shadow_attempt(task) and stopped_without_terminal(self.d.db,task):
+                if empty_attempt(task) and stopped_without_terminal(self.d.db,task):
                     try:
-                        self.batch.defer_idle(task_id,'Empty, settled advisory review submission',empty_shadow=True)
+                        self.batch.defer_idle(task_id,'Empty, settled advisory review submission',empty_purpose='shadow_review')
                         state = 'deferred'
                     except QueueBusy:
                         raise

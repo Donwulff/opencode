@@ -34,6 +34,31 @@ class IntegrationTests(unittest.TestCase):
     def target_git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.target), *args], stderr=subprocess.PIPE).decode().strip()
 
+    def test_review_report_is_a_summary_only_for_manifested_deliveries(self):
+        base=self.git('rev-parse','HEAD')
+        task='review-1'
+        folder=self.repo/'integration'/task
+        folder.mkdir(parents=True)
+        for name in ('review.md','results.json'):
+            (folder/name).write_text('record')
+            files={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir()
+                   if p.name!='artifact-sha256.json'}
+            (folder/'artifact-sha256.json').write_text(json.dumps({'files':files}))
+            self.git('add','integration')
+            self.git('commit','-m','Report')
+            tip=self.git('rev-parse','HEAD')
+            with self.assertRaises(DispatchError):
+                archive_record(self.repo,task,base,tip,tip,True)
+            if name=='review.md':
+                with self.assertRaises(DispatchError):
+                    archive_record(self.repo,task,base,tip,tip,False)
+        self.assertEqual(len(archive_record(self.repo,task,base,tip,tip,False)[1]),3)
+        (folder/'review.md').write_text('changed')
+        self.git('commit','-am','Stale digest')
+        tip=self.git('rev-parse','HEAD')
+        with self.assertRaises(DispatchError):
+            archive_record(self.repo,task,base,tip,tip,False)
+
     def test_pins_manifest_preserves_all_byte_and_membership_checks(self):
         base=self.git('rev-parse','HEAD')
         task='manifest-1';directory=self.repo/'integration'/task;directory.mkdir(parents=True)

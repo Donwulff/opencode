@@ -62,8 +62,9 @@ def archive_record(repo, task_id, base, task_tip, final_tip, planning):
         mode, kind, oid = entry.split()
         require(mode in (b'100644',b'100755') and kind==b'blob','Non-regular evidence file')
         files[path.decode().removeprefix(directory+'/')] = oid.decode()
-    require(set(paths)=={directory+'/'+p for p in files} and 'README.md' in files,
-            'Evidence directory is incomplete or inherited')
+    require(set(paths)=={directory+'/'+p for p in files}, 'Evidence directory is incomplete or inherited')
+    require('README.md' in files or (not planning and {'review.md','results.json'} <= files.keys()),
+            'Missing delivery summary')
     if planning:
         require(set(files)=={'README.md','followups.json'}, 'Unexpected planning outputs')
         require(isinstance(json.loads(git(repo,'cat-file','blob',files['followups.json'])).get('tasks'),list),

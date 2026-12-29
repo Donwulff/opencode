@@ -37,7 +37,7 @@ def stopped_without_terminal(db, task):
     return True
 
 
-def empty_shadow_attempt(task):
+def empty_attempt(task):
     return (task and task['cursor']==0 and not task['enqueued'] and not task['delivered']
             and task['run_start'] is None and task['delivery_run'] is None)
 
@@ -410,7 +410,7 @@ class Batch:
         return self.status()
 
     def defer_idle(self, task_id, reason, *, through=None, effects_through=None, moved_through=None,
-                   failed_through=None, empty_shadow=False):
+                   failed_through=None, empty_purpose=None):
         require(reason.strip() and len(reason.encode()) <= 4096, "Supply a bounded deferral reason")
         proofs = sum(value is not None for value in (through, effects_through, moved_through, failed_through))
         require(proofs <= 1, 'Select one held tail proof')
@@ -462,14 +462,15 @@ class Batch:
             self.d.reconcile(task_id)
             task = self.d.task(task_id)
             require(stopped_without_terminal(self.d.db, task), "No settled missing-terminal receipt")
-            if empty_shadow:
-                require(json.loads(queued['spec']).get('purpose')=='shadow_review' and empty_shadow_attempt(task),
-                        'Only a shadow review with an empty journal can be deferred automatically')
+            if empty_purpose is not None:
+                require(empty_purpose in ('shadow_review','planning') and empty_attempt(task)
+                        and json.loads(queued['spec']).get('purpose')==empty_purpose,
+                        'Automatic deferral requires a matching empty review or planning journal')
             reg = json.loads(task['registry'])
             client = self.d.client_factory(reg['connection'])
             local = self.d.check_binding(reg, client)
-            if empty_shadow:
-                require(local['head']==reg['head'] and not local['status'], 'Review checkout has possible effects')
+            if empty_purpose is not None:
+                require(local['head']==reg['head'] and not local['status'], 'Checkout has possible effects')
             require(client.idle(task['session_id']), "Session still owns active or pending work")
             client.viewed_suffix(task['session_id'], task['cursor'])
             with self.d.atomic():

@@ -854,6 +854,12 @@ remain recorded. The pool rechecks liveness and the event tail at admission;
 new activity or an unavailable session API restores the execution reservation.
 Use a separate assignment for any replacement work.
 
+The observer can defer an idle planning or advisory review submission with
+an empty journal and an unchanged, clean checkout. It rechecks the exact
+purpose and idle proof under the queue lock. The planner keeps its original
+key. Changed inputs can produce a new plan. Deliveries and attempts with
+recorded execution stay outside this recovery path.
+
 For a blocked original execution ending in `provider.transport` or with matching
 `provider.invalid-request` errors on the final step and execution, use
 `batch.py --db LEDGER defer-idle TASK --failed-through CURSOR --reason REASON`
