@@ -66,6 +66,49 @@ def same_reference(repo, base, origin, path):
     return bool(original and original == oid(base))
 
 
+def pinned_dependencies(repo, receipt, raw, references):
+    """One hop from a delivery receipt. Never read arbitrary paths or newer target bytes."""
+    try:
+        record = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(record,dict) or record.get('task',receipt['task_id']) != receipt['task_id']:
+        return
+    pins = record.get('pins',record.get('files'))
+    if not isinstance(pins,list) or len(pins)>128:
+        return
+    siblings = {PurePosixPath(p).parent for p in references}
+    seen = set()
+    for pin in pins:
+        if not isinstance(pin,dict):
+            continue
+        path, origin, size, expected = (pin.get(k) for k in ('path','commit','bytes','sha256'))
+        if (not isinstance(path,str) or len(path)>300 or path in references or path in seen
+                or not re.fullmatch(r'integration/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|json|md|txt|log|exit)',path)
+                or not (PurePosixPath(path).parent in siblings or re.match(r'integration/auto-[0-9a-f]{24}/',path))
+                or not isinstance(origin,str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?',origin)
+                or type(size) is not int or not 0 <= size <= 8*1024*1024
+                or not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected)):
+            continue
+        seen.add(path)
+        # Compare modes and identities before reading. Only expose bytes already
+        # present on the verified submission, even when the receipt cites an older tip.
+        args = ['git','--no-replace-objects','-C',str(repo)]
+        def read(*parts):
+            out = subprocess.run([*args,*parts],capture_output=True)
+            return out.stdout if out.returncode==0 else None
+        entry = read('ls-tree',receipt['final_commit'],'--',path)
+        blob = None
+        if (entry and entry.startswith((b'100644 blob ',b'100755 blob '))
+                and entry==read('ls-tree',origin,'--',path)):
+            oid = entry.split()[2].decode()
+            if read('cat-file','-s',oid)==f'{size}\n'.encode():
+                data = read('cat-file','blob',oid)
+                if data is not None and len(data)==size and hashlib.sha256(data).hexdigest()==expected:
+                    blob=data
+        yield path,origin,blob
+
+
 class ShadowBusy(QueueBusy):
     """Shadow lock unavailable; its protected operation has not started."""
     pass
@@ -211,6 +254,17 @@ class Shadow:
                         if m.isfile():
                             require(m.size <= 8*1024*1024, 'Oversized archive member')
                             put('raw/'+digest(path)[:12]+'/'+m.name.removeprefix('./'),archive.extractfile(m).read())
+        receipt_path = 'integration/'+task_id+'/durable-external-pins.json'
+        dependencies, unavailable = {}, []
+        if not previous and receipt_path in paths and receipt_path in exported:
+            raw = (directory/'evidence'/receipt_path).read_bytes()
+            for path, origin, blob in pinned_dependencies(repo,receipt,raw,references):
+                if blob is None:
+                    unavailable.append(path)
+                elif path not in exported:
+                    put('evidence/'+path,blob)
+                    origins[path] = dependencies[path] = origin
+                    exported.add(path)
         for name in ['AGENTS.md','PLAN.md','HANDOVER.md']:
             r = subprocess.run(['git','-C',repo,'show',target+':'+name],capture_output=True)
             if r.returncode == 0: put('target/'+name,r.stdout)
@@ -237,6 +291,9 @@ class Shadow:
             if origins.get(path) == origin and path not in paths
             and same_reference(repo, receipt['base'], origin, path))
         body['link_scope'] = 'direct inputs only' if previous else 'one hop from submitted files only'
+        if dependencies or unavailable:
+            body['verified_dependency_origins'] = dependencies
+            body['unverified_dependency_paths'] = unavailable
         if previous:
             body['prior_preparation'] = previous
         write_json(directory/'input.json',body)

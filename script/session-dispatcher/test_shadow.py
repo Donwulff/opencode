@@ -100,6 +100,50 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(len(body['file_origins']), 262)
         self.assertEqual(len(list((Path(case['directory']) / 'evidence' / 'integration' / task).iterdir())), 262)
 
+    def test_freeze_matching_dependency_receipts_without_trusting_arbitrary_origins(self):
+        import hashlib
+        self.configure(capacity=1)
+        task = 'pin-review'
+        path = 'integration/auto-'+'a'*24+'/tools/helper.py'
+        source = self.repo/path
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'old')
+        self.git('add','integration')
+        self.git('commit','-m','Dependency')
+        origin = self.git('rev-parse','HEAD')
+        pin = dict(path=path,commit=origin,bytes=3,sha256=hashlib.sha256(b'old').hexdigest())
+        from shadow import pinned_dependencies
+        def read(value,tip=origin,refs=()):
+            return list(pinned_dependencies(self.repo,dict(task_id=task,final_commit=tip),
+                                            json.dumps(dict(pins=[value])),refs))
+        self.assertEqual(read(pin),[(path,origin,b'old')])
+        self.assertEqual(read(pin,refs=[path]),[])
+        for change in (dict(bytes=4),dict(sha256='0'*64),dict(commit='1'*40)):
+            self.assertEqual(read(dict(pin,**change))[0][2],None)
+        for change in (dict(path='/tmp/private.py'),dict(path='integration/../private.py'),
+                       dict(commit='HEAD'),dict(bytes=True),dict(bytes=8*1024*1024+1)):
+            self.assertEqual(read(dict(pin,**change)),[])
+        self.approve()
+        self.policy['enabled'] = False
+        self.batch.enqueue(task,'worker','Inspect fixed Git inputs.',[f'integration/{task}/'],self.policy)
+        self.batch.tick(self.at)
+        folder = self.repo/'integration'/task
+        folder.mkdir()
+        (folder/'durable-external-pins.json').write_text(json.dumps(dict(files=[pin])))
+        self.git('add','integration')
+        self.git('commit','-m',f'Dependency receipt\n\nOpenCode-Task: {task}')
+        self.api.finish()
+        self.configure(state='paused')
+        self.batch.tick(self.at)
+        root = Path(self.shadow.capture(task)['directory'])
+        body = json.loads((root/'input.json').read_text())
+        self.assertEqual(body['verified_dependency_origins'],{path:origin})
+        self.assertEqual(body['files']['evidence/'+path],pin['sha256'])
+        self.assertEqual((root/'evidence'/path).read_bytes(),b'old')
+        source.write_bytes(b'new')
+        self.git('commit','-am','Changed dependency')
+        self.assertIsNone(read(pin,self.git('rev-parse','HEAD'))[0][2])
+
     def test_capture_freezes_declared_input_at_its_origin_commit(self):
         from autonomy import Autonomy
         self.git('checkout','target')

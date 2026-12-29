@@ -845,6 +845,13 @@ evidence, unknown admission/delivery, a missing terminal, or any
 missing/non-superseded continuation keep the conservative reservation. Nothing
 here resumes, edits or discards the retained record.
 
+A frozen advisory review can include one hop of additional Git evidence
+from the delivery's durable-external-pins.json. Small source and record
+files under archived delivery paths or in assigned integration directories
+must match a regular Git blob at both the cited commit and the submission,
+including the recorded size and SHA-256. These inputs are data only. The
+original reference map wins. Direct-input-only recovery skips this expansion.
+
 For a session that lost its terminal event, `batch.py --db LEDGER defer-idle
 TASK --reason REASON` explicitly defers that enrolled task after a fresh
 reconciliation. It requires an unchanged binding, an idle session with no
