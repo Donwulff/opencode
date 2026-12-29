@@ -998,6 +998,39 @@ class AutonomyTests(unittest.TestCase):
         missing=self.item('missing-parent-file');missing['references']=['integration/not-a-real-file']
         with self.assertRaisesRegex(DispatchError,'Reference missing'):self.auto.add(missing,task)
 
+    def test_interrupted_empty_creation_needs_newer_plan_and_idle_session(self):
+        self.managed_options()
+        db = self.dispatcher.db
+        key = 'propose-interrupted'
+        item = dict(self.item(key), kind='offline')
+        self.auto.add(item, 'planner')
+        task = 'auto-'+digest([self.c['id'],key])[:24]
+        with patch.object(self.auto, 'activity', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.auto.new_worker(key, task, item)
+        def state():
+            self.auto.settle_obsolete_creations()
+            return db.execute('SELECT state FROM autonomy_item WHERE key=?',(key,)).fetchone()[0]
+        self.assertEqual(state(), 'creating_session')
+        self.auto.add(dict(item, key='propose-later'), 'planner')
+        self.auto.save('propose-later', 'completed', {}, 'later')
+        client = test_shadow.Client(self.api)
+        with patch.object(self.dispatcher,'client_factory',return_value=client), \
+                patch.object(client,'idle',create=True,return_value=False) as idle, \
+                patch.object(client,'tail',create=True,return_value=0) as tail:
+            self.assertEqual(state(), 'creating_session')
+            idle.return_value = True
+            tail.return_value = 1
+            self.assertEqual(state(), 'creating_session')
+            tail.return_value = 0
+            db.execute("INSERT INTO registry SELECT ?,snapshot FROM registry WHERE name='worker'", (task,))
+            self.assertEqual(state(), 'creating_session')
+            db.execute("DELETE FROM registry WHERE name=?", (task,))
+            self.assertEqual(state(), 'superseded')
+            self.assertEqual(state(), 'superseded')
+        self.assertEqual(len(self.api.creates), 1)
+        self.assertTrue((self.aroot/task).is_dir())
+        self.assertFalse(db.execute('SELECT 1 FROM queued').fetchone())
+
     def test_lost_create_reply_is_held_and_never_replayed(self):
         self.c['workers']=[];self.api.lose_create=True
         self.auto.add(self.item(),'operator-policy');self.auto.tick()

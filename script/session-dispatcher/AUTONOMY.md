@@ -38,6 +38,13 @@ wakes, urgent prerequisite reviews and bounded per-issue escalation now address
 those in `coordinator.py`. A stable workset does not create a planning loop.
 All existing task/learning verification, ownership, resource and merge gates stay.
 
+After an interrupted planner session creation, the observer can mark the
+unsent intent superseded once a later plan has completed under the same
+policy. It checks the original session identity, checkout, empty journal,
+idle state and absence of registrations, tasks and consumers. It keeps both
+session and checkout. It never repeats creation or submits the stale prompt.
+Delivery requests and ambiguous attempts keep their existing holds.
+
 The next useful acceptance test is the live approved delivery graph draining
 through learning, review and dependency admission while new useful work is
 prepared. Do not postpone that behind a bulk importer or a new scheduler.

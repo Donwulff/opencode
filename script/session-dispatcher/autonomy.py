@@ -1278,6 +1278,48 @@ class Autonomy:
                 results.append(dict(task=task,status='inspection_failed'))
         return results
 
+    def settle_obsolete_creations(self):
+        """Under writer.lock, retire only superseded, never enrolled planning intents."""
+        if not self.c.get('managed_worktrees'):
+            return
+        db = self.d.db
+        rows = db.execute("""SELECT a.* FROM autonomy_item a WHERE a.policy=?
+            AND a.source='planner' AND a.state='creating_session'
+            AND EXISTS (SELECT 1 FROM autonomy_item b WHERE b.policy=a.policy
+                AND b.source='planner' AND b.state='completed' AND b.rowid>a.rowid
+                AND b.updated>a.updated AND b.task_id IS NOT NULL)""", (self.c['id'],)).fetchall()
+        for row in rows:
+            key = row['key']
+            suffix = digest([self.c['id'], key])[:24]
+            task, sid = 'auto-'+suffix, 'ses_auto'+suffix
+            root = str(Path(self.c['root'])/task)
+            try:
+                detail = json.loads(row['detail'])
+                if (row['task_id'] != task or detail.get('session_id') != sid
+                        or detail.get('new_worktree') != root
+                        or json.loads(row['payload'])['kind'] != 'offline'):
+                    continue
+                client = self.d.client_factory(self.c['connection'])
+                info = client.json('GET', '/api/session/'+sid)['data']
+                if (info['id'] != sid or info['location']['directory'] != root
+                        or not self.activity(root) or not client.idle(sid) or client.tail(sid) != 0):
+                    continue
+                with self.batch.lock(), self.d.atomic():
+                    if (db.execute("""SELECT 1 FROM registry WHERE name=? OR json_extract(snapshot,'$.session_id')=?
+                                      OR json_extract(snapshot,'$.worktree')=?""", (task,sid,root)).fetchone()
+                            or db.execute('SELECT 1 FROM queued WHERE task_id=?',(task,)).fetchone()
+                            or db.execute('SELECT 1 FROM task WHERE id=? OR worktree=?',(task,root)).fetchone()
+                            or db.execute('SELECT 1 FROM unit WHERE task_id=?',(task,)).fetchone()
+                            or db.execute('SELECT 1 FROM autonomy_item WHERE instr(payload,?)',(task,)).fetchone()
+                            or row != db.execute('SELECT * FROM autonomy_item WHERE policy=? AND key=?',
+                                                 (self.c['id'],key)).fetchone()):
+                        continue
+                    self.save(key, 'superseded', {
+                        'reason':'Newer plan completed. Idle session with empty log, no enrollment or task. Preserve without replay.',
+                        'creation_updated':row['updated']})
+            except (DispatchError, QueueBusy, OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+                continue  # Uncertain ownership keeps the original intent.
+
     def settle_empty_planners(self):
         # A lost planner can otherwise reserve inference and veto all later plans.
         # Keep the original key, checkout and session. Never replay the submission.
@@ -1299,6 +1341,7 @@ class Autonomy:
 
     def _tick(self):
         at = datetime.now(timezone.utc)
+        self.settle_obsolete_creations()
         self.settle_empty_planners()
         snapshot = report(self.d.path, include_outcomes=False)
         self.consume(snapshot)
