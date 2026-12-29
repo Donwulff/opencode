@@ -101,6 +101,12 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(len(list((Path(case['directory']) / 'evidence' / 'integration' / task).iterdir())), 262)
 
     def test_freeze_matching_dependency_receipts_without_trusting_arbitrary_origins(self):
+        self.check_dependency_receipt('durable-external-pins.json')
+
+    def test_freeze_matching_short_form_dependency_receipt(self):
+        self.check_dependency_receipt('external-pins.json')
+
+    def check_dependency_receipt(self, name):
         import hashlib
         self.configure(capacity=1)
         task = 'pin-review'
@@ -129,7 +135,7 @@ class ShadowTests(unittest.TestCase):
         self.batch.tick(self.at)
         folder = self.repo/'integration'/task
         folder.mkdir()
-        (folder/'durable-external-pins.json').write_text(json.dumps(dict(files=[pin])))
+        (folder/name).write_text(json.dumps(dict(files=[pin])))
         self.git('add','integration')
         self.git('commit','-m',f'Dependency receipt\n\nOpenCode-Task: {task}')
         self.api.finish()

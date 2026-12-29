@@ -254,9 +254,13 @@ class Shadow:
                         if m.isfile():
                             require(m.size <= 8*1024*1024, 'Oversized archive member')
                             put('raw/'+digest(path)[:12]+'/'+m.name.removeprefix('./'),archive.extractfile(m).read())
-        receipt_path = 'integration/'+task_id+'/durable-external-pins.json'
+        # Both delivery conventions use the same path/commit/bytes/sha256
+        # records. Read only one, preferring the canonical receipt even
+        # if malformed. Keep the same bounded one-hop verification.
+        receipt_path = next((p for name in ('durable-external-pins.json','external-pins.json')
+                             if (p := 'integration/'+task_id+'/'+name) in paths), None)
         dependencies, unavailable = {}, []
-        if not previous and receipt_path in paths and receipt_path in exported:
+        if not previous and receipt_path in exported:
             raw = (directory/'evidence'/receipt_path).read_bytes()
             for path, origin, blob in pinned_dependencies(repo,receipt,raw,references):
                 if blob is None:
