@@ -733,6 +733,51 @@ class AutonomyTests(unittest.TestCase):
         self.assertEqual(len(json.loads(row[0])['rejected']),1)
         self.assertIsNotNone(self.dispatcher.db.execute("SELECT 1 FROM autonomy_item WHERE key='good-followup'").fetchone())
 
+    def test_only_all_host_read_requests_on_an_active_offline_delivery_are_rejected(self):
+        self.auto.add(self.item(),'operator-policy')
+        self.auto.tick()
+        self.batch.tick(self.at)
+        self.api.finish(terminal=None)
+        self.api.sessions['ses_fixture']['active']=True
+        self.batch.tick(self.at)
+        self.c['managed_worktrees']=str(self.root)
+        db=self.dispatcher.db
+        task,sid,cursor=db.execute("SELECT id,session_id,cursor FROM task").fetchone()
+        requests=[]
+        replies=[]
+        class Waiting:
+            def json(_,method,path,payload=None):
+                if method=='GET':
+                    return {'data':requests[:]}
+                replies.append((path,payload))
+                requests.clear()  # a rejection also answers siblings
+            def tail(_,session):
+                return cursor
+        self.dispatcher.client_factory=lambda _:Waiting()
+        req=dict(id='per_first',sessionID=sid,source=dict(type='tool'),action='read',
+                 resources=[str(Path(self.ledger).parent/'builds'/'old'/'report')])
+        def check():
+            return self.auto.offline_permissions()
+        for other in (dict(action='write'),dict(resources=['README.md']),dict(sessionID='ses_other'),
+                      dict(resources=[req['resources'][0]+'/../../unrelated']),dict(source={})):
+            requests[:]=[req,dict(req,id='per_other',**other)]
+            self.assertEqual(check()[0]['status'],'pending')
+        requests[:]=[req,dict(req,id='per_second')]
+        with patch.object(self.auto,'admission_gate',return_value='outside_window'):
+            self.assertEqual(check()[0]['status'],'pending')
+        with patch.object(Waiting,'tail',return_value=cursor+1):
+            self.assertEqual(check()[0]['status'],'pending')
+        db.execute("UPDATE task SET hazard='moved'")
+        self.assertEqual(check(),[])
+        db.execute("UPDATE task SET hazard=NULL")
+        self.assertFalse(replies)
+        with patch.object(self.auto,'admission_gate',return_value=None):
+            self.assertEqual(check(),[dict(task=task,status='rejected_host_read',count=2)])
+        self.assertEqual(check(),[])
+        self.assertEqual(len(replies),1)
+        self.assertEqual(replies[0][0],'/api/session/'+sid+'/permission/per_first/reply')
+        self.assertEqual(replies[0][1]['decision'],'reject')
+
     def test_empty_idle_planner_releases_capacity_without_resubmission(self):
         class LostBeforeAdmission(test_shadow.Client):
             def json(self, method, path, payload=None):

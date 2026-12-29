@@ -992,6 +992,9 @@ class Autonomy:
             context['available_followup_recipes'] = []
             context['standing_native_recipe_scopes'] = {}
             context['native_recipe_scopes'] = []
+        if item['kind'] in ('offline','fixture') and self.c.get('managed_worktrees'):
+            output += (' Host build directories are outside this assignment. Use only pinned Git inputs '
+                       'and owned fixtures. A path in evidence is not permission to read it.')
         if self.compact_offline and item['kind'] == 'offline':
             output += (' Historical delivery directories may be sparse. Read omitted files using '
                        'git show at the exact reference_origins or dependency commit. Never change '
@@ -1054,7 +1057,10 @@ class Autonomy:
             self.seed_issues = []
             self.shadow_pending = False
             self.archives = []
+            permissions = self.offline_permissions()
             result = self._tick()
+            if permissions:
+                result['offline_permissions'] = permissions
             if self.shadow_issue:
                 result['shadow_issue'] = self.shadow_issue
             if self.seed_issues:
@@ -1218,6 +1224,56 @@ class Autonomy:
         if wait and json.loads(row['detail']).get('wait') != wait:
             self.save(row['key'], 'pending', {'wait':wait})
         return not wait
+
+    def offline_permissions(self):
+        """Refuse only unassigned host build reads in our running managed delivery.
+
+        One rejection can resolve the whole outstanding group. Never answer
+        a mixed group, grant access, or resend a cached permission request.
+        """
+        if not self.c.get('managed_worktrees'):
+            return []
+        rows = self.d.db.execute("""SELECT t.id,t.registry,t.session_id,q.spec,t.cursor FROM task t
+            JOIN queued q ON q.task_id=t.id JOIN autonomy_item a ON a.task_id=t.id
+            WHERE a.policy=? AND a.state='queued' AND q.state='active' AND t.state='running'
+            AND json_extract(a.payload,'$.kind') IN ('fixture','offline')
+            AND coalesce(json_extract(q.spec,'$.purpose'),'delivery')='delivery'
+            AND t.delivered=1 AND t.terminal IS NULL AND t.hazard IS NULL AND t.issue IS NULL
+            AND t.run_start=t.delivery_run""",(self.c['id'],)).fetchall()
+        results = []
+        builds = Path(self.d.path).parent / 'builds'
+        def outside(request):
+            paths = request.get('resources')
+            return (request.get('sessionID') == sid and request.get('action') == 'read'
+                    and request.get('source',{}).get('type') == 'tool'
+                    and re.fullmatch(r'per_[A-Za-z0-9_-]+',request.get('id',''))
+                    and isinstance(paths,list) and paths and all(
+                        isinstance(p,str) and builds in Path(p).parents and '..' not in Path(p).parts
+                        and not Path(p).is_relative_to(reg['worktree']) for p in paths))
+        for task,raw,sid,spec,cursor in rows:
+            reg = json.loads(raw)
+            if (reg != json.loads(spec)['registration'] or reg['session_id']!=sid
+                    or reg['connection']!=self.c['connection'] or reg['model']!=self.c['model']
+                    or not re.fullmatch(r'ses_[A-Za-z0-9_-]+',sid)):
+                continue
+            try:
+                client = self.d.client_factory(reg['connection'])
+                route = '/api/session/'+sid+'/permission'
+                requests = client.json('GET',route)['data']
+                if not requests:
+                    continue
+                status = 'pending'
+                if (isinstance(requests,list) and all(outside(r) for r in requests)
+                        and client.tail(sid)==cursor and not self.admission_gate(datetime.now(timezone.utc))):
+                    client.json('POST',route+'/'+requests[0]['id']+'/reply', {
+                        'decision':'reject',
+                        'message':'Host builds are outside this offline assignment. Use the pinned Git inputs '
+                                  'and neutral fixtures only. Report any missing observation.'})
+                    status = 'rejected_host_read'
+                results.append(dict(task=task,status=status,count=len(requests)))
+            except (DispatchError,OSError,ValueError,TypeError,KeyError,AttributeError,http.client.HTTPException):
+                results.append(dict(task=task,status='inspection_failed'))
+        return results
 
     def settle_empty_planners(self):
         # A lost planner can otherwise reserve inference and veto all later plans.

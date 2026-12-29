@@ -338,6 +338,15 @@ provisioning. The task, scope, recipe, reference origins and exact dependencies
 are retained. The rolling context prioritizes active assignments and records
 how many entries were available for each list.
 
+Managed offline and fixture deliveries use pinned Git inputs. A read of
+the dispatcher's host builds outside the checkout can block a running
+session on tool permissions. The observer reports these requests in
+`offline_permissions`. During open admission it can reject a group made
+up entirely of such reads after verifying the registered running task
+and journal position. One rejection can resolve the group. It never
+grants access, answers mixed groups or resubmits the task. Recheck
+pending requests and journal events before intervening.
+
 The private version-1 policy requires `id`, `root` (existing0700), `database`,
 `repository`, full frozen `base`, `connection`, `model`, `pool`, `service_state`,
 `workers` (existing approved registry names), `protected_worktrees`, `learning`,
