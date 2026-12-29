@@ -104,13 +104,13 @@ class ShadowTests(unittest.TestCase):
         self.check_dependency_receipt('durable-external-pins.json')
 
     def test_freeze_matching_short_form_dependency_receipt(self):
-        self.check_dependency_receipt('external-pins.json')
+        self.check_dependency_receipt('external-pins.json','helper.pm')
 
-    def check_dependency_receipt(self, name):
+    def check_dependency_receipt(self, name, filename='helper.py'):
         import hashlib
         self.configure(capacity=1)
         task = 'pin-review'
-        path = 'integration/auto-'+'a'*24+'/tools/helper.py'
+        path = 'integration/auto-'+'a'*24+'/tools/'+filename
         source = self.repo/path
         source.parent.mkdir(parents=True)
         source.write_bytes(b'old')
@@ -149,6 +149,29 @@ class ShadowTests(unittest.TestCase):
         source.write_bytes(b'new')
         self.git('commit','-am','Changed dependency')
         self.assertIsNone(read(pin,self.git('rev-parse','HEAD'))[0][2])
+
+    def test_only_direct_verified_predecessor_lists_all_frozen_names(self):
+        from shadow import predecessor_trees
+        task = 'auto-'+'a'*24
+        prefix = 'integration/'+task+'/'
+        folder = self.repo/prefix
+        (folder/'tests').mkdir(parents=True)
+        for name in ('README.md','tests/fixture.py'):
+            (folder/name).write_text('contents')
+        self.git('add','integration')
+        self.git('commit','-m','Delivery')
+        tip = self.git('rev-parse','HEAD')
+        (folder/'scratch').write_text('not frozen')
+        refs = {prefix+'README.md':tip}
+        edge = dict(task=task,when='verified')
+        def trees(edges):
+            return dict(predecessor_trees(self.repo,edges,refs))
+        self.assertEqual(trees([]),{})
+        self.assertEqual(trees([dict(edge,when='integrated')]),{})
+        self.assertEqual(json.loads(trees([edge])[task]),dict(commit=tip,directory=prefix,
+                         files=[prefix+'README.md',prefix+'tests/fixture.py']))
+        refs[prefix+'other'] = '0'*40
+        self.assertEqual(trees([edge]),{})
 
     def test_capture_freezes_declared_input_at_its_origin_commit(self):
         from autonomy import Autonomy

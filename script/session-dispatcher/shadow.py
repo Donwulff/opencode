@@ -66,6 +66,25 @@ def same_reference(repo, base, origin, path):
     return bool(original and original == oid(base))
 
 
+def predecessor_trees(repo, edges, references):
+    """Complete names for directly referenced delivery trees, never workspace scratch."""
+    for edge in edges:
+        task = edge.get('task', '')
+        if edge.get('when') != 'verified' or not re.fullmatch(r'auto-[0-9a-f]{24}',task):
+            continue
+        folder = 'integration/'+task+'/'
+        tips = {origin for path, origin in references.items() if path.startswith(folder)}
+        if len(tips)!=1:
+            continue
+        tip, = tips
+        if not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?',tip):
+            continue
+        raw = git(repo, '--no-replace-objects', 'ls-tree', '-r', '-z', '--name-only', tip, '--', folder)
+        if raw:
+            names = [name.decode('utf-8','surrogateescape') for name in raw.split(b'\0')[:-1]]
+            yield task, json.dumps(dict(commit=tip, directory=folder, files=names), indent=2).encode()
+
+
 def pinned_dependencies(repo, receipt, raw, references):
     """One hop from a delivery receipt. Never read arbitrary paths or newer target bytes."""
     try:
@@ -84,7 +103,7 @@ def pinned_dependencies(repo, receipt, raw, references):
             continue
         path, origin, size, expected = (pin.get(k) for k in ('path','commit','bytes','sha256'))
         if (not isinstance(path,str) or len(path)>300 or path in references or path in seen
-                or not re.fullmatch(r'integration/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|json|md|txt|log|exit)',path)
+                or not re.fullmatch(r'integration/(?:[A-Za-z0-9_-]+/)+[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:py|pm|json|md|txt|log|exit)',path)
                 or not (PurePosixPath(path).parent in siblings or re.match(r'integration/auto-[0-9a-f]{24}/',path))
                 or not isinstance(origin,str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?',origin)
                 or type(size) is not int or not 0 <= size <= 8*1024*1024
@@ -276,6 +295,9 @@ class Shadow:
         put('finish.py',Path(__file__).with_name('shadow_finish.py').read_bytes())
         queued = self.d.db.execute('SELECT spec FROM queued WHERE task_id=?',(task_id,)).fetchone()
         assignment = json.loads(queued[0]) if queued else {}
+        if not previous:
+            for parent, listing in predecessor_trees(repo, assignment.get('dependencies',[]), references):
+                put('predecessors/'+parent+'.json', listing)
         body = {'receipt':receipt,'target_commit':target,'kind':kind,'shadow_task':task,'risks':list(RISKS),'files':pins,
                 'file_origins':origins,'original_assignment':assignment.get('text'),
                 'declared_dependencies':assignment.get('dependencies',[]),
