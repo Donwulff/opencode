@@ -81,6 +81,10 @@ Client may use Schema/Protocol but not Core/Server; SDK composes the layers.
    by fixing their source contracts first, then running the generator and staging
    its output. Do not combine the generated conflict blocks manually. Git keeps
    the path marked unmerged until the regenerated file is staged.
+   This also applies to the minified `packages/cli-rs/crates/plugin/src/pipe/compat.js`.
+   Check for the `js-host: compat.js` output after the Rust endpoint count.
+   If rustfmt fails there, check its version inside `packages/cli-rs` where
+   rustup applies the package toolchain pin.
 
 5. Audit additions and renames **before committing**, even when Git reported only
    a few conflicts:
@@ -405,3 +409,22 @@ always enabled, so `-mcp_resilience` no longer switches it off.
 
 Keep the notification relay origin and callback path checks when integrating
 mobile push changes. Custom relay origins are supplied through server options.
+
+At `b9a3da26d7`, Core uses the AI package's `Retry.schedule`. Keep the fork's
+61-second cap for both provider and plugin delays. Pass `retry: false` on
+Core-managed calls so the AI layer cannot retry inside a serialized attempt.
+For buffered generation, wrap each attempt with `ModelInference.serialize`
+before applying `ModelRetry.retry` so backoff releases the inference slot.
+
+Code Mode's execution service carries both Location config and the optional
+progress callback. Preserve config on paths without progress tracking too.
+Check initial and redirected URLs in `codemode/fetch.ts`. In session model
+requests, pass the final `executable` definitions to tool execution and provide
+`Tool.RequestModel` during both context hooks and execution. Core tests now
+import AI test helpers from `../../ai/test/lib/testing`.
+
+Check fork-only callers even when the path audit is clean. Inference now
+accepts `TextRequest`. Session context emits tool guidance separately via
+`SessionSystemPrompt.instructions`, so strip the legacy
+`${OPENCODE_TOOL_GUIDANCE}` placeholder from provider templates and leave
+explicit agent prompts alone.

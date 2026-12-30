@@ -7,7 +7,7 @@ import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeTool } from "@opencode/core/codemode/tool"
 import { ai } from "@opencode/ai/effect"
 import { openai } from "@opencode/ai/providers"
-import { compileRequest } from "@opencode/ai/testing"
+import { compileRequest } from "../../ai/test/lib/testing"
 import { Config } from "@opencode/core/config"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -125,7 +125,7 @@ test("execute rows cap long input strings, and cut them to a preview once a scri
   expect(result.metadata).toEqual({ toolCalls: result.output.toolCalls })
 })
 
-test("with full_codemode, raw-text models set execute's timeout and background on a first line", async () => {
+test("raw-text models set execute's timeout and background on a first line", async () => {
   const base = openai({ apiKey: "test" }).model("gpt-5.4")
   const model = languageModel({
     ...base,
@@ -148,7 +148,7 @@ test("with full_codemode, raw-text models set execute's timeout and background o
   )
   expect(tool.format.definition).toContain('ff_pair: "\\"timeout\\"" " "* ":" " "* /[1-9][0-9]*/')
   expect(tool.format.definition).toContain('| "\\"background\\"" " "* ":" " "* ("true" | "false")')
-  // Without `full_codemode` the code is the only parameter, and goes out as plain text.
+  // Without `full_codemode`, execute still carries optional timeout and background.
   const plain = await Effect.runPromise(
     compileRequest(
       ai.request({
@@ -158,13 +158,17 @@ test("with full_codemode, raw-text models set execute's timeout and background o
       }),
     ),
   )
-  expect(plain.body.tools[0]).toMatchObject({ type: "custom", name: "execute", format: { type: "text" } })
+  expect(plain.body.tools[0]).toMatchObject({
+    type: "custom",
+    name: "execute",
+    format: { type: "grammar", syntax: "lark", definition: tool.format.definition },
+  })
 })
 
-test("with full_codemode, execute names Bun's file APIs instead of ruling out filesystem access", () => {
+test("with full_codemode, execute names file(path) instead of ruling out filesystem access", () => {
   const description = createCodeMode(new Map(), allowAll, codeModeServices(process.cwd())).description
   expect(description).toContain(
-    "Use `fetch` for HTTP requests, and `Bun.file`, `Bun.write`, and `Bun.Glob` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
+    "Use `fetch` for HTTP requests, and `file(path)` instead of Node's `fs`. Imports and timers (`setTimeout`, sleep) aren't available; all other external access goes through `tools`.",
   )
   expect(description).not.toContain("direct filesystem access")
   expect(description.split("\n")[0]).toBe(
@@ -174,6 +178,10 @@ test("with full_codemode, execute names Bun's file APIs instead of ruling out fi
   expect(description).not.toContain("variables stay in the REPL")
   expect(description).toContain("at the top of `code`")
   expect(description).not.toContain(carryOver)
+  expect(description).toContain(
+    "Await every call whose completion matters; pending calls are interrupted when the script ends. Minimize turns: batch all independent calls you already need in one `Promise.allSettled` (all tool calls run concurrently), and chain ready edits with their check in the same script. Do not spend a separate call on each command or edit.",
+  )
+  expect(description).not.toContain("Do as much as you can in one script")
 
   const plain = CodeModeTool.create({
     inventory: { tools: new Map() },
@@ -183,6 +191,10 @@ test("with full_codemode, execute names Bun's file APIs instead of ruling out fi
   }).description
   expect(plain).not.toContain("// @input:")
   expect(plain).not.toContain(carryOver)
+  expect(plain).toContain(
+    "Await every call whose completion matters; pending calls are interrupted when the script ends. Do as much as you can in one script: independent calls together with `Promise.allSettled`, dependent steps in order.",
+  )
+  expect(plain).not.toContain("Minimize turns:")
 
   const longest = CodeModeTool.create({
     inventory: { tools: new Map() },
@@ -1259,7 +1271,7 @@ describe("Code Mode opencode:// fetch", () => {
       expect.objectContaining({
         action: "opencode_api",
         resources: [`POST /api/session/${context.sessionID}/prompt`],
-        save: ["POST *"],
+        save: ["POST /api/session/*/prompt"],
       }),
     ])
     const denied = permissionService({
