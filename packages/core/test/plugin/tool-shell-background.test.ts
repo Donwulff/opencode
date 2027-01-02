@@ -71,7 +71,8 @@ it.effect("hides background from a model that forbids it and leaves other models
       }),
     )
     yield* ShellTool.Plugin.effect(yield* PluginHost.make(plugins, "test"))
-    const definition = (yield* toolDefinitions(registry)).find((tool) => tool.name === "shell")
+    const definitions = yield* toolDefinitions(registry, undefined, { tools: { direct: new Set(["shell"]) } })
+    const definition = definitions.find((tool) => tool.name === "shell")
     if (!definition) throw new Error("shell tool not registered")
     const advertised = definition.inputSchema
     const event = (modelRef: Model.Ref): SessionHooks["context"] => ({

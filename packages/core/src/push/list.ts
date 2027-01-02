@@ -22,6 +22,7 @@ export const Stored = Schema.Struct({
   settings: Push.DeviceSettings,
   sessions: Schema.Record(Schema.String, Push.Bell),
   paused: Schema.Boolean,
+  principalId: Schema.optional(Schema.String),
   createdAt: Push.Time,
   updatedAt: Push.Time,
 })
@@ -43,8 +44,14 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("PushList
 }
 
 export interface Interface {
-  readonly register: (id: Push.DeviceID, input: Push.Register) => Effect.Effect<Push.Registered, InvalidError>
+  readonly register: (
+    id: Push.DeviceID,
+    input: Push.Register,
+    options?: { readonly principalId?: string },
+  ) => Effect.Effect<Push.Registered, InvalidError>
   readonly remove: (id: Push.DeviceID) => Effect.Effect<void>
+  /** Removes every push registration created by the given authenticated principal (`dev_*` or `old_*`). */
+  readonly removeByPrincipal: (principalId: string) => Effect.Effect<void>
   /** Removes the phone after its relay answered gone, unless it has registered a new callback URL since. */
   readonly removeGone: (id: Push.DeviceID, callbackURL: string) => Effect.Effect<void>
   readonly hasDevices: () => Effect.Effect<boolean>
@@ -178,7 +185,11 @@ const make = (options?: Options) =>
       return bells
     })
 
-    const register = Effect.fn("PushList.register")(function* (id: Push.DeviceID, input: Push.Register) {
+    const register = Effect.fn("PushList.register")(function* (
+      id: Push.DeviceID,
+      input: Push.Register,
+      options?: { readonly principalId?: string },
+    ) {
       const now = yield* Clock.currentTimeMillis
       if (!validURL(input.callbackURL, allowed))
         return yield* new InvalidError({ reason: "callbackURL must be a /v2/notify/ URL on a notification relay" })
@@ -189,6 +200,7 @@ const make = (options?: Options) =>
         input.settings ??
         Option.getOrUndefined(existing)?.settings ??
         ({ default: "all" } satisfies Push.DeviceSettings)
+      const principalId = options?.principalId ?? Option.getOrUndefined(existing)?.principalId
       if (Option.isSome(existing) && existing.value.phoneKey === input.publicKey) {
         yield* kv.set(deviceKey(id), {
           ...existing.value,
@@ -197,6 +209,7 @@ const make = (options?: Options) =>
           callbackURL: input.callbackURL,
           expiresAt: input.expiresAt,
           settings,
+          ...(principalId !== undefined ? { principalId } : {}),
           updatedAt: now,
         })
         yield* changed
@@ -218,6 +231,7 @@ const make = (options?: Options) =>
         settings,
         sessions: Option.isSome(existing) ? existing.value.sessions : {},
         paused: Option.isSome(existing) ? existing.value.paused : false,
+        ...(principalId !== undefined ? { principalId } : {}),
         createdAt: Option.isSome(existing) ? existing.value.createdAt : now,
         updatedAt: now,
       }
@@ -230,6 +244,19 @@ const make = (options?: Options) =>
       if (Option.isNone(yield* readDevice(id))) return
       yield* kv.remove(deviceKey(id))
       yield* changed
+    })
+
+    const removeByPrincipal = Effect.fn("PushList.removeByPrincipal")(function* (principalId: string) {
+      if (!principalId) return
+      let removed = false
+      for (const entry of yield* scan(devicePrefix)) {
+        const stored = decodeStored(entry.value)
+        if (Option.isSome(stored) && stored.value.principalId === principalId) {
+          yield* kv.remove(entry.key)
+          removed = true
+        }
+      }
+      if (removed) yield* changed
     })
 
     const removeGone = Effect.fn("PushList.removeGone")(function* (id: Push.DeviceID, callbackURL: string) {
@@ -357,8 +384,9 @@ const make = (options?: Options) =>
     })
 
     return Service.of({
-      register: (id, input) => lock.withPermit(register(id, input)),
+      register: (id, input, options) => lock.withPermit(register(id, input, options)),
       remove: (id) => lock.withPermit(remove(id)),
+      removeByPrincipal: (principalId) => lock.withPermit(removeByPrincipal(principalId)),
       removeGone: (id, callbackURL) => lock.withPermit(removeGone(id, callbackURL)),
       hasDevices,
       update: (id, patch) => lock.withPermit(update(id, patch)),

@@ -8,7 +8,6 @@ import { Effect, Result, Schema } from "effect"
 import { Bom } from "@opencode/util/bom"
 import { Config } from "../../config.js"
 import { ConfigEntryObserver } from "../../config/plugin/entry-observer.js"
-import { Flag } from "../../flag.js"
 import { toolFailure } from "../runtime.js"
 import { Environment } from "../../environment/index.js"
 import { Formatter } from "../../formatter.js"
@@ -62,22 +61,19 @@ export const Plugin = {
     const permission = yield* Permission.Service
     const guard = yield* CommandGuard.make()
     yield* ConfigEntryObserver.observe(yield* Config.Service, ctx.event, ctx.tool.reload())
-    const flags = yield* Flag.Service
 
     yield* ctx.tool
       .transform((editor) =>
         editor.add({
           name,
-          options: flags.current().full_codemode.enabled
-            ? {
-                codemode: {
-                  pinned: true,
-                  description:
-                    "Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes).",
-                },
-                permission: "edit",
-              }
-            : { codemode: false, permission: "edit" },
+          options: {
+            codemode: {
+              pinned: true,
+              description:
+                "Apply multi-file edits inside `*** Begin Patch` ... `*** End Patch`. Start each operation with `*** Add File: <path>` (every content line prefixed with `+`), `*** Delete File: <path>`, or `*** Update File: <path>` (optional `*** Move to: <path>`, then `@@ [context]` hunks with space/`-`/`+` line prefixes).",
+            },
+            permission: "edit",
+          },
           description: DESCRIPTION,
           input: Input,
           freeform: { type: "lark", grammar: GRAMMAR },

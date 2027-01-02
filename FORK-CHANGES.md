@@ -21,6 +21,19 @@ what the controls protect. The older feature index below describes V1.
 | Reading large files | V2 read returns `next` and accepts explicit offsets. This provides continuation without hidden per-file state. The V1 repeated-read cursor is absent. |
 | Case-insensitive glob | V2 glob uses ripgrep's `--glob`. The V1 `--iglob` behavior is absent. Restoring it would change match sets. Treat that as a separate compatibility decision. |
 
+### Code Mode at upstream `10a24bf71f`
+
+Full Code Mode defaults to on for all models in local and dev builds.
+Releases enable it for selected model families. Set `experimental.full_codemode`
+to a boolean or a map of model globs to booleans. The last matching glob
+wins, and unmatched models follow the build default. The shell's
+`settings.shell.background: false` policy still applies inside Code Mode.
+
+Use `await tools.generate.text({ prompt: "Summarize this text …" })` in place
+of the former `llm()` global. This stateless call uses the `generate_text`
+permission and receives no session history. With a `schema`, it returns a
+validated value and may make up to three attempts to satisfy the schema.
+
 ### Optional Plan guidance
 
 Remove the fork's `plan_reminder` key from any remaining agent configs.

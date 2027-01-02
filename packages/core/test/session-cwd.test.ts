@@ -19,6 +19,7 @@ import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Job } from "@opencode/core/job"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Devices } from "@opencode/core/device"
 import { Machines } from "@opencode/core/machine/machines"
 import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
@@ -52,7 +53,7 @@ import { AppProcess } from "@opencode/util/process"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { tempGlobalLayer } from "./fixture/global"
-import { makeWorker } from "./fixture/machine-worker"
+import { enrollWorker, makeWorker } from "./fixture/machine-worker"
 import { promptLocationNode } from "./fixture/prompt-location"
 import { disabledPersistentPtyLayer } from "./fixture/persistent-pty"
 import { location } from "./fixture/location"
@@ -172,7 +173,7 @@ describe("Session cwd in a workspace environment", () => {
       const current = (id: Session.ID) =>
         SessionCwd.current(id).pipe(
           Effect.provideService(Environment.Service, sandbox),
-          Effect.provide(Flag.testLayer([], { overrides: "machines" })),
+          Effect.provide(Flag.testLayer([], { overrides: "devices" })),
         )
 
       expect(yield* current(fromLocal.id)).toBeUndefined()
@@ -251,6 +252,7 @@ const graph = (fixture: Fixture, realPermissions = false) =>
       Flag.node,
       Formatter.node,
       Location.node,
+      Devices.node,
       Machines.node,
       Model.node,
       PluginHooks.node,
@@ -304,7 +306,7 @@ const fixture = (directory: string): Fixture => ({ directory, assertions: [], pr
 
 const connected = (machines: Machines.Interface, name: string) =>
   Effect.gen(function* () {
-    const id = yield* machines.add(name)
+    const id = yield* enrollWorker(name)
     const worker = yield* makeWorker({ connect: (connection) => machines.connect(id, connection) })
     yield* worker.restore
     return { id, worker }
@@ -359,7 +361,7 @@ const withSessionRow = (
 /** What the runner binds to a step: the cwd's place, or nothing when the Session has none or machines are off. */
 const currentCwd = (session: Session.Info) => SessionCwd.current(session.id)
 
-const on = testEffect(Layer.succeed(Flag.Overrides, "machines"))
+const on = testEffect(Layer.succeed(Flag.Overrides, "devices"))
 const off = testEffect(Layer.succeed(Flag.Overrides, "-machines"))
 
 on.live("resolves bare reads and writes inside a paired machine's cwd", () =>

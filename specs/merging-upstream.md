@@ -136,7 +136,10 @@ Client may use Schema/Protocol but not Core/Server; SDK composes the layers.
    tool/session/server tests as appropriate. Core's runner isolates HOME and XDG;
    config tests also walk ancestors, so an unrelated `.agents` or `.claude` directory
    above the temporary root can contaminate expectations. Use a clean temporary
-   root rather than deleting unrelated files. Network fixtures require permission
+   root outside any checkout. In particular, `FileAccess` uses `Project.root`
+   for saved external-directory permissions. A scratch directory inside the
+   checkout makes the patch move test inherit the repository root instead of
+   the fixture directory. Network fixtures require permission
    to bind loopback ports. Read `.opencode/skills/unit-tests/SKILL.md` before changing
    tests. Tests must run from package directories.
 
@@ -398,8 +401,8 @@ affinity, with the configured endpoint fallback for AI SDK providers. New
 sessions without a configured model can follow the latest unarchived top-level
 session across projects, subject to the effective Location model catalog.
 
-`full_codemode` and `home_memory` remain enabled by default on local and dev
-builds and disabled by default on releases. Full Code Mode now saves suspended
+`home_memory` defaults to on in local and dev builds and off in releases.
+See the January notes for model-specific `full_codemode` defaults. Full Code Mode saves suspended
 scripts in the local cache and exposes a smaller catalog of pinned tools and
 namespaces. Home memory queues maintenance after a day when it finds recent
 conversation text. It can run from any active local Location and uses normal
@@ -428,3 +431,26 @@ accepts `TextRequest`. Session context emits tool guidance separately via
 `SessionSystemPrompt.instructions`, so strip the legacy
 `${OPENCODE_TOOL_GUIDANCE}` placeholder from provider templates and leave
 explicit agent prompts alone.
+
+## January 2027 merge lessons
+
+At `10a24bf71f`, shell and patch always register pinned Code Mode metadata.
+Session context and model requests resolve `flags.fullCodeMode(model)`.
+The global flag can be enabled while a particular model uses direct tools.
+Keep the shell and patch command guards on the execution paths, and retain
+shell output for re-reading based on `context.codemode`. In shell tests,
+combine upstream's direct snapshot and `-full_codemode` override with the
+fork's `SessionModelTransport.node` in the production layer. Request
+`tools.direct` for shell in the fork's background schema test too. A default
+snapshot can omit shell from direct definitions even after registration.
+
+Keep the fork's Effect generator for shell start. It reads `RequestModel`
+and acquires the per-session foreground permit. Preserve upstream's durable
+notification handling too. Cancellation discards the job and clears pending
+notifications, while a failed completion admission leaves the row for recovery.
+
+Session generation now calls `context.preview` and uses `Token.scale(model)`
+for added content. Keep `ModelInference.serialize` inside the retry boundary.
+Stateless Code Mode calls moved from `llm()` to `tools.generate.text`.
+Check `tool/plugin/text-generate.ts` and `test/codemode-agents-e2e.test.ts`
+when reviewing permissions and schema retries.
