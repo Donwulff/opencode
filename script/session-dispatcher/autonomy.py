@@ -45,7 +45,7 @@ def policy(path):
             or timestamp(c['until']).tzinfo is not None, 'Explicit autonomy deadline required')
     require(type(c.get('reuse_only', False)) is bool, 'reuse_only must be boolean')
     require(type(c.get('sync_integrated_workers', False)) is bool, 'sync_integrated_workers must be boolean')
-    for key in ('shadow_spare_only', 'native_operator_seeds_only'):
+    for key in ('shadow_spare_only', 'native_operator_seeds_only', 'recover_shadow_reads'):
         require(type(c.get(key, False)) is bool, key + ' must be boolean')
     shadow_scopes = c.get('shadow_scopes', list(c['scopes']))
     require(isinstance(shadow_scopes, list) and all(s in c['scopes'] for s in shadow_scopes),
@@ -1174,6 +1174,10 @@ class Autonomy:
     def tick_shadow(self, snapshot, at):
         from shadow import Shadow, policy as shadow_policy
         shadow = Shadow(self.d, shadow_policy(self.c['shadow_policy']))
+        if self.c.get('recover_shadow_reads') and not self.admission_gate(at):
+            require(all(shadow.c[k] == self.c[k] for k in ('connection','database','model','repository')),
+                    'Review recovery binding mismatch')
+            shadow.recover_reads = True
         cases = shadow.collect()
         archives = self.archive_preflight(self.archive_candidates(snapshot))
         self.archive_ready(archives,cases)

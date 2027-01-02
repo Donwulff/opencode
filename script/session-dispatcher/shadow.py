@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import re
 import subprocess
 import tarfile
 
+import review_recovery
 from batch import Batch, QueueBusy, empty_attempt, stopped_without_terminal, timestamp
 from datetime import datetime, timezone
 from dispatch import Dispatcher, DispatchError, digest, git, require
@@ -36,6 +38,75 @@ def policy(path):
     require(not root.stat().st_mode & 0o077 and not root.is_relative_to(Path(c['repository']).resolve()),
             'Keep shadow receipts private and outside the project')
     return c
+
+
+def review_clues(directory, pins, task_id):
+    """Point to claims worth comparing. Never infer a missing test or a verdict."""
+    yield 'Navigation clues only. Check material claims against the actual inputs. A mention alone is not an objection.'
+    available = {PurePosixPath(p).name for p in pins if p.startswith('evidence/')}
+    prefix = 'evidence/integration/'+task_id+'/'
+    for name in sorted(pins):
+        if name != 'patches/learning.diff' and not (
+                name.startswith('evidence/') and name.endswith('/README.md')):
+            continue
+        data = (directory/name).read_bytes()
+        if len(data) > 256*1024:
+            continue
+        examples, exits = {}, []
+        for number, line in enumerate(data.splitlines(),1):
+            if name == 'patches/learning.diff' and not line.startswith(b'+'):
+                continue
+            for match in re.finditer(rb'`(?:[\w.-]+/)*([\w.-]+\.(?:py|pl|pm|sh))`',line):
+                script = match[1].decode()
+                if script not in available and len(examples)<6:
+                    examples.setdefault(script,number)
+            if name == prefix+'README.md' and re.search(rb'\bexit(?:ed)?\s+[*`]*-?\d',line,re.I):
+                exits.append(number)
+        if examples:
+            yield 'Script names without a matching evidence basename in '+json.dumps(name)+' (first line per name) '+json.dumps(examples)
+        if exits:
+            yield 'Compare reported exits in README.md lines '+str(exits[:40])+' with results and receipts. Check retries separately.'
+
+
+def review_map(repo, receipt, original, pins, directory):
+    """Navigation only. Preserve the full contract, diffs, file origins and independent evidence."""
+    header, marker, raw = original.partition('\nOperator-policy-bound task data:\n')
+    context = None
+    if marker:
+        try:
+            context = json.loads(raw)
+        except ValueError:
+            pass
+    if isinstance(context, dict) and context.get('task') == receipt['task_id']:
+        # Skip live queue snapshots and unrelated backlog, never change the original assignment.
+        keep = ('task','scope','scope_authorization','objective','recipe','references','dependencies')
+        header += '\n'+json.dumps({k:context[k] for k in keep if k in context}, indent=2)
+    else:
+        header = original
+    lines = ['Frozen assignment (see input.json for full context)', header]
+    duplicates = {}
+    learning = set(git(repo, 'diff', '--name-only', '--no-renames', '-z', receipt['task_commit'],
+                       receipt['final_commit']).decode().split('\0')[:-1])
+    for phase, base, tip in [('task',receipt['base'],receipt['task_commit']),
+                             ('learning',receipt['task_commit'],receipt['final_commit'])]:
+        lines.append('Phase '+phase+' (status, evidence path, size, lines, equal content if present)')
+        names = git(repo, 'diff', '--name-status', '--no-renames', '-z', base, tip).decode().split('\0')[:-1]
+        for status, path in zip(names[::2], names[1::2]):
+            row = status+'\t'+json.dumps(path, ensure_ascii=False)[1:-1]
+            name = 'evidence/'+path
+            if phase == 'task' and path in learning:
+                row += '\tchanged again in learning, inspect both diffs'
+            elif name in pins and status != 'D':
+                data = (directory/name).read_bytes()
+                row += f'\t{len(data)} bytes\t{len(data.splitlines())} lines'
+                prior = duplicates.setdefault(pins[name], path)
+                if prior != path:
+                    row += '\tsame bytes as '+json.dumps(prior)
+            lines.append(row)
+    lines.extend(review_clues(directory, pins, receipt['task_id']))
+    data = ('\n'.join(lines)+'\n').encode()
+    if len(data) <= 128*1024:
+        return data
 
 
 def assessment(v):
@@ -137,6 +208,7 @@ class Shadow:
     def __init__(self, dispatcher, config):
         self.d, self.c, self.root = dispatcher, config, Path(config['root'])
         self.batch = Batch(dispatcher)
+        self.recover_reads = False
 
     def cases(self):
         return [read_json(p) for p in sorted(self.root.glob('case-*.json'))]
@@ -322,6 +394,9 @@ class Shadow:
             body['unverified_dependency_paths'] = unavailable
         if previous:
             body['prior_preparation'] = previous
+        index = review_map(repo,receipt,assignment.get('text',''),pins,directory)
+        if index and total+len(index) <= 32*1024*1024:
+            put('review-map.txt',index)
         write_json(directory/'input.json',body)
         case['input_hash'] = digest(body)
         subprocess.run(['git','init','-q','-b','shadow-'+case_id,str(directory)],check=True,capture_output=True)
@@ -331,10 +406,7 @@ class Shadow:
         subprocess.run(['git','-C',str(directory),'commit','-q','-m','Frozen shadow inputs'],check=True)
         case.update(stage='creating_session',base=git(directory,'rev-parse','HEAD').decode().strip())
         self.save(case)
-        permissions = [{'action':'*','resource':'*','effect':'deny'}, {'action':'read','resource':'*','effect':'allow'},
-                       {'action':'glob','resource':'*','effect':'allow'}, {'action':'grep','resource':'*','effect':'allow'},
-                       {'action':'edit','resource':'result.json','effect':'allow'}, {'action':'edit','resource':'review.md','effect':'allow'},
-                       {'action':'shell','resource':'python3 finish.py','effect':'allow'}]
+        permissions = review_recovery.PERMISSIONS
         client = self.d.client_factory(self.c['connection'])
         session = client.json('POST','/api/session',{'id':sid,'title':'Shadow: '+task_id,'agent':'build',
             'location':{'directory':str(directory)},'model':self.c['model'],'permissions':permissions})['data']
@@ -371,6 +443,16 @@ class Shadow:
             if case['stage'] in ('complete','needs_review') or not row:
                 continue
             state = row[0]
+            if self.recover_reads and state in ('active','blocked'):
+                try:
+                    review_recovery.recover(self,case,state)
+                except QueueBusy:
+                    raise
+                except (DispatchError, OSError, KeyError, TypeError, ValueError, http.client.HTTPException):
+                    # An unconfirmed interrupt must never be retried.
+                    if case.get('read_recovery'):
+                        case['read_recovery']['state'] = 'held'
+                        self.save(case)
             if state == 'active':
                 task = self.d.db.execute('SELECT * FROM task WHERE id=?',(task_id,)).fetchone()
                 if empty_attempt(task) and stopped_without_terminal(self.d.db,task):

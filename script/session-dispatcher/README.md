@@ -294,6 +294,29 @@ Native session creation and queueing have durable intent; interrupted setup is
 held, never automatically replayed. Inspect the case stage and existing native
 session/queue before explicit recovery. A failed shadow does not fail its source.
 
+New reviews include a hash-pinned `review-map.txt` when it fits the
+capture budget. It lists changes by phase and identical contents, plus
+pointers to reported exits and script names without matching evidence
+basenames. These are navigation aids. Missing names alone do not prove
+a required input is missing. The original task, source, diffs, receipts
+and review verdict rules remain authoritative.
+
+For a continuous autonomy observer, set `recover_shadow_reads` to true
+in its pinned policy to allow one checkpoint continuation for an isolated
+forward review. The option defaults off. It needs the existing attempt
+ledger, an open pool and matching project, connection and model. The
+review must be repeating the same read and result across six distinct
+assistant steps. Only completed local read, glob and grep tools on the
+original restricted session qualify. The observer checks the replay,
+permissions, pending input, forms and clean frozen checkout before
+interrupting, then checks the exact settled checkpoint before preparing
+the same task on the same session and model. The case records intent
+before the interrupt. An uncertain reply, write, changed input, missing
+history, unfinished tool or prior continuation prevents another attempt.
+Review still has to finish and pass ordinary collection and integration.
+This option never recovers authors, learning, calibration replays or
+native tasks.
+
 Stop adding cases at ten units or three classification disagreements pending
 adjudication; these are not automatically labelled material errors. Existing
 cases keep observing and delivery continues. Agreement is not ground truth.
@@ -1026,7 +1049,7 @@ external/background/tool effects have been inspected and settled. Git and a
 terminal tool event cannot establish those effects generically. No command text
 is replayed or used to guess that a shell command was harmless. Unfinished tools,
 missing terminal events, foreign input, history gaps and out-of-scope changes
-remain blocked even with that flag. There is no standing automatic retry policy.
+remain blocked even with that flag. The opt-in read-only review check above is the sole automatic checkpoint exception.
 
 Every prior receipt, binding and failure remains in the private attempt snapshots;
 status/review expose attempt references. Old quota events remain attributed to

@@ -17,6 +17,15 @@ import test_operations
 
 class Client(test_lifecycle.ForkClient):
     def json(self, method, path, payload=None):
+        if method == 'POST' and path.endswith('/interrupt'):
+            sid = path.split('/')[3]
+            self.api.interrupts.append(sid)
+            self.api.sessions[sid]['active'] = False
+            self.api.append(sid, 'session.step.failed', error=dict(type=getattr(self.api,'stop_error','aborted')))
+            self.api.append(sid, 'session.execution.interrupted', reason='user')
+            if getattr(self.api,'lose_interrupt',False):
+                raise DispatchError('Unconfirmed interrupt')
+            return {'interrupted': True}
         if method == 'POST' and path == '/api/session':
             self.api.creates.append(copy.deepcopy(payload))
             sid = self.api.session(Path(payload['location']['directory']),payload['id'])
@@ -39,7 +48,7 @@ class ShadowTests(unittest.TestCase):
     def setUp(self):
         test_batch.BatchTests.setUp(self)
         self.ready_for_review()
-        self.api.creates=[];self.api.lose_create=False
+        self.api.interrupts=[];self.api.creates=[];self.api.lose_create=False
         self.dispatcher.client_factory=lambda _:Client(self.api)
         self.root_shadow=self.root/'shadows';self.root_shadow.mkdir(mode=0o700)
         self.config={'version':1,'database':str(self.ledger),'root':str(self.root_shadow),'repository':str(self.repo),
@@ -61,6 +70,126 @@ class ShadowTests(unittest.TestCase):
         self.configure(state='paused')
         self.batch.tick(self.at)
         return self.shadow.collect()[0]
+
+    def read_loop(self, count=6):
+        from recovery import Recovery
+        Recovery(self.dispatcher)
+        self.configure(capacity=2)
+        case = self.capture()
+        self.batch.tick()
+        sid = case['session_id']
+        self.api.finish(sid, terminal=None)
+        self.api.sessions[sid]['active'] = True
+        for n in range(count):
+            self.read_event(sid, n)
+        self.batch.tick()
+        return case
+
+    def read_event(self, sid, n, offset=100, name='read'):
+        fields = dict(id='call'+str(n), assistantMessageID='msg'+str(n))
+        self.api.append(sid,'session.tool.input.started',name=name,**fields)
+        self.api.append(sid,'session.tool.called',input={'path':'guide','offset':offset},executed=False,**fields)
+        self.api.append(sid,'session.tool.success',content='last line',executed=False,**fields)
+
+    def test_scoped_read_recovery_once_preserves_the_review(self):
+        case = self.read_loop()
+        self.shadow.collect()
+        self.assertNotIn('read_recovery', self.shadow.cases()[0])
+        self.shadow.recover_reads = True
+        first = self.shadow.collect()[0]
+        self.assertEqual(first['read_recovery']['state'], 'interrupted')
+        self.batch.tick()
+        observer = Shadow(self.dispatcher, self.config)
+        observer.recover_reads = True
+        resumed = observer.collect()[0]
+        self.assertEqual(resumed['read_recovery']['state'], 'prepared')
+        self.batch.tick()
+        self.assertEqual(self.dispatcher.task(case['shadow_task'])['session_id'], case['session_id'])
+        self.assertEqual(self.api.posts[-1][1]['metadata']['continuation_attempt'], 1)
+        self.assertEqual(observer.collect()[0]['input_hash'],case['input_hash'])
+        self.assertEqual(self.finish(case)['stage'],'complete')
+        self.assertEqual(self.api.interrupts, [case['session_id']])
+
+    def test_no_interruption_on_progress_forms_writes_or_drift(self):
+        self.shadow.recover_reads = True
+        case = self.read_loop(5)
+        sid = case['session_id']
+        self.shadow.collect()
+        self.read_event(sid,5,offset=200)
+        self.shadow.collect()
+        for i in range(6,11):
+            self.read_event(sid,i,offset=200)
+        self.api.sessions[sid]['forms'] = ['waiting']
+        self.batch.tick()
+        self.shadow.collect()
+        self.api.sessions[sid]['forms'] = []
+        path = Path(case['directory'])/'review.md'
+        path.write_text('partial')
+        self.shadow.collect()
+        path.unlink()
+        self.read_event(sid,11,name='edit')
+        for i in range(12,18):
+            self.read_event(sid,i)
+        self.batch.tick()
+        self.shadow.collect()
+        self.assertFalse(self.api.interrupts)
+
+    def test_lost_interrupt_reply_is_not_permission_to_resume(self):
+        self.shadow.recover_reads = True
+        self.read_loop()
+        self.api.lose_interrupt = True
+        self.assertEqual(self.shadow.collect()[0]['read_recovery']['state'], 'held')
+        self.batch.tick()
+        self.shadow.collect()
+        self.assertEqual(len(self.api.interrupts), 1)
+        self.assertFalse(self.dispatcher.db.execute("SELECT 1 FROM attempt").fetchone())
+
+    def test_provider_failure_during_interrupt_never_retries(self):
+        self.api.stop_error = 'provider.error'
+        self.shadow.recover_reads = True
+        self.read_loop()
+        self.shadow.collect()
+        self.batch.tick()
+        self.assertEqual(self.shadow.collect()[0]['read_recovery']['state'],'held')
+        self.shadow.collect()
+        self.assertEqual(len(self.api.interrupts),1)
+        self.assertFalse(self.dispatcher.db.execute("SELECT 1 FROM attempt").fetchone())
+
+    def test_changed_checkpoint_after_interruption_stops_recovery(self):
+        self.shadow.recover_reads = True
+        case = self.read_loop()
+        self.shadow.collect()
+        self.batch.tick()
+        (Path(case['directory'])/'review.md').write_text('unexpected')
+        self.assertEqual(self.shadow.collect()[0]['read_recovery']['state'],'held')
+        self.assertEqual(len(self.api.interrupts),1)
+        self.assertFalse(self.dispatcher.db.execute("SELECT 1 FROM attempt").fetchone())
+
+    def test_map_points_to_unpinned_mentions_and_exits_without_expanding_inputs(self):
+        from shadow import review_clues
+        files = {'patches/learning.diff': '-removed `old.py`\n+requires `helper.py`',
+                 'evidence/integration/example/README.md': 'exited **1**\nretry Exit 0\n`check.py`',
+                 'evidence/integration/example/check.py': 'pass',
+                 'evidence/old/README.md': 'Uses `other.py`'}
+        for name, text in files.items():
+            path = self.root/name
+            path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_text(text)
+        summary = '\n'.join(review_clues(self.root, files, 'example'))
+        self.assertIn('"helper.py": 2',summary)
+        self.assertIn('"other.py": 1',summary)
+        self.assertNotIn('old.py',summary)
+        self.assertNotIn('check.py',summary)
+        self.assertIn('[1, 2]',summary)
+
+    def test_review_map_separates_new_files_from_changed_and_unchanged_inputs(self):
+        case = self.capture()
+        folder = Path(case['directory'])
+        index = (folder/'review-map.txt').read_text()
+        self.assertIn('M\tREADME.md', index)
+        self.assertIn('Change pending to verified.', index)
+        self.assertNotIn('target/HANDOVER.md', index)
+        self.assertIn('review-map.txt', json.loads((folder/'input.json').read_text())['files'])
 
     def test_capture_is_fresh_frozen_and_restart_deduplicated(self):
         case=self.capture();body=json.loads((Path(case['directory'])/'input.json').read_text())
